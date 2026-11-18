@@ -96,6 +96,10 @@ type CollectionWorkLoad struct {
 	// than vanishing from the answer. See ChannelWorkload.ResourceGroup.
 	ResourceGroup  string
 	PreferredNodes map[string]int64
+
+	// CancelOnFailure stops sibling stream opens after a channel exhausts
+	// its retries. Successful opens must outlive Execute.
+	CancelOnFailure context.CancelCauseFunc
 }
 
 // ForChannel derives the ChannelWorkload for one shard of w, carrying every
@@ -623,6 +627,9 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 			err := lb.ExecuteWithRetry(ctx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
 			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 				unknownOnce.Do(func() { unknownErr = err })
+			}
+			if err != nil && workload.CancelOnFailure != nil {
+				workload.CancelOnFailure(err)
 			}
 			return err
 		})
