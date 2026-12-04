@@ -164,7 +164,6 @@ func TestSearchTaskStreamingConfigRefresh(t *testing.T) {
 					ctx: t.Context(), SearchRequest: req, schema: schema, lb: lb,
 					resultBuf: typeutil.NewConcurrentSet[*internalpb.SearchResults](),
 					request: &milvuspb.SearchRequest{SearchParams: []*commonpb.KeyValuePair{
-						{Key: "enableReduceStream", Value: strconv.FormatBool(!tc.enabled)},
 						{Key: "reduceStreamChunkBytes", Value: "1"},
 					}},
 				}
@@ -270,7 +269,6 @@ func TestQueryTaskStreamingConfigRefresh(t *testing.T) {
 					ctx: t.Context(), RetrieveRequest: req, schema: schema, lb: lb,
 					resultBuf: typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
 					request: &milvuspb.QueryRequest{QueryParams: []*commonpb.KeyValuePair{
-						{Key: "enableReduceStream", Value: strconv.FormatBool(!tc.enabled)},
 						{Key: "reduceStreamChunkBytes", Value: "1"},
 					}},
 				}
@@ -293,4 +291,127 @@ func TestQueryTaskStreamingConfigRefresh(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPerRequestEnableReduceStreamOverride(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	cfg := &params.ProxyCfg
+	t.Cleanup(func() {
+		params.Reset(cfg.EnableReduceStream.Key)
+		params.Reset(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key)
+	})
+	schema := mustNewSchemaInfo(constructCollectionSchema(testInt64Field, testFloatVecField, testVecDim, "test"))
+
+	for _, serverEnabled := range []bool{false, true} {
+		for _, wantStream := range []bool{false, true} {
+			t.Run("Search/server="+strconv.FormatBool(serverEnabled)+"/param="+strconv.FormatBool(wantStream), func(t *testing.T) {
+				params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(serverEnabled))
+				params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, "1")
+				qn := mocks.NewMockQueryNodeClient(t)
+				lb := shardclient.NewMockLBPolicy(t)
+				task := &SearchTask{
+					ctx: t.Context(), schema: schema, lb: lb,
+					SearchRequest: &internalpb.SearchRequest{
+						Base: &commonpb.MsgBase{}, Nq: 1, Topk: 1,
+						SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+					},
+					resultBuf: typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+					request: &milvuspb.SearchRequest{SearchParams: []*commonpb.KeyValuePair{
+						{Key: enableReduceStreamParamKey, Value: strconv.FormatBool(wantStream)},
+					}},
+				}
+				chunk := &internalpb.SearchResults{
+					Status: merr.Success(), MetricType: "L2", NumQueries: 1, TopK: 1,
+					ResultData: genSearchResultData(1, 1, []int64{1}, []float32{0.9}),
+				}
+				chunk.ResultData.Topks = []int64{1}
+				if wantStream {
+					qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+						return &testLeaderSearchStream{ctx: rpcCtx, chunks: []*internalpb.SearchResults{chunk}}, nil
+					}).Once()
+				} else {
+					qn.EXPECT().Search(mock.Anything, mock.Anything).Return(chunk, nil).Once()
+				}
+				lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Once()
+				lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+					return w.Exec(ctx, 1, qn, "ch")
+				}).Once()
+				require.NoError(t, task.Execute(t.Context()))
+			})
+
+			t.Run("Query/server="+strconv.FormatBool(serverEnabled)+"/param="+strconv.FormatBool(wantStream), func(t *testing.T) {
+				params.Save(cfg.EnableReduceStream.Key, strconv.FormatBool(serverEnabled))
+				qn := mocks.NewMockQueryNodeClient(t)
+				lb := shardclient.NewMockLBPolicy(t)
+				task := &QueryTask{
+					ctx: t.Context(), schema: schema, lb: lb,
+					RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, Limit: 10},
+					resultBuf:       typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
+					request: &milvuspb.QueryRequest{QueryParams: []*commonpb.KeyValuePair{
+						{Key: enableReduceStreamParamKey, Value: strconv.FormatBool(wantStream)},
+					}},
+				}
+				chunk := &internalpb.RetrieveResults{
+					Status: merr.Success(),
+					Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+					FieldsData: []*schemapb.FieldData{
+						getFieldData("int64", 100, schemapb.DataType_Int64, []int64{10}, 1),
+					},
+				}
+				if wantStream {
+					qn.EXPECT().QueryReduceStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_QueryReduceStreamClient, error) {
+						return &testLeaderQueryStream{ctx: rpcCtx, chunks: []*internalpb.RetrieveResults{chunk}}, nil
+					}).Once()
+				} else {
+					qn.EXPECT().Query(mock.Anything, mock.Anything).Return(chunk, nil).Once()
+				}
+				lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Once()
+				lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+					return w.Exec(ctx, 1, qn, "ch")
+				}).Once()
+				require.NoError(t, task.Execute(t.Context()))
+			})
+		}
+	}
+
+	t.Run("rejects_invalid_and_unsupported", func(t *testing.T) {
+		params.Save(cfg.EnableReduceStream.Key, "false")
+		searchInvalid := &SearchTask{
+			ctx: t.Context(), schema: schema,
+			SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+			request: &milvuspb.SearchRequest{SearchParams: []*commonpb.KeyValuePair{
+				{Key: enableReduceStreamParamKey, Value: "maybe"},
+			}},
+		}
+		require.ErrorIs(t, searchInvalid.Execute(t.Context()), merr.ErrParameterInvalid)
+
+		params.Save(params.QueryNodeCfg.PartialResultRequiredDataRatio.Key, "0.9")
+		searchUnsupported := &SearchTask{
+			ctx: t.Context(), schema: schema,
+			SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+			request: &milvuspb.SearchRequest{SearchParams: []*commonpb.KeyValuePair{
+				{Key: enableReduceStreamParamKey, Value: "true"},
+			}},
+		}
+		require.ErrorIs(t, searchUnsupported.Execute(t.Context()), merr.ErrParameterInvalid)
+
+		queryUnsupported := &QueryTask{
+			ctx: t.Context(), schema: schema,
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, IsCount: true},
+			request: &milvuspb.QueryRequest{QueryParams: []*commonpb.KeyValuePair{
+				{Key: enableReduceStreamParamKey, Value: "true"},
+			}},
+		}
+		require.ErrorIs(t, queryUnsupported.Execute(t.Context()), merr.ErrParameterInvalid)
+
+		queryRequeryUnsupported := &QueryTask{
+			ctx: t.Context(), schema: schema, reQuery: true,
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, Limit: 10},
+			request: &milvuspb.QueryRequest{QueryParams: []*commonpb.KeyValuePair{
+				{Key: enableReduceStreamParamKey, Value: "true"},
+			}},
+		}
+		require.ErrorIs(t, queryRequeryUnsupported.Execute(t.Context()), merr.ErrParameterInvalid)
+	})
 }

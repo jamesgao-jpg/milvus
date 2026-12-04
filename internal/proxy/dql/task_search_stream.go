@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"strconv"
 	"sync"
 
 	"github.com/cockroachdb/errors"
@@ -18,10 +19,29 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
+
+const enableReduceStreamParamKey = "enableReduceStream"
+
+// resolveReduceStreamEnabled applies a per-request enableReduceStream override
+// over proxy.enableReduceStream, rejecting true on unsupported requests.
+func resolveReduceStreamEnabled(params []*commonpb.KeyValuePair, supported bool, op string) (bool, error) {
+	if value, err := funcutil.GetAttrByKeyFromRepeatedKV(enableReduceStreamParamKey, params); err == nil {
+		enabled, parseErr := strconv.ParseBool(value)
+		if parseErr != nil {
+			return false, merr.WrapErrParameterInvalidMsg("%s must be a boolean, got %q", enableReduceStreamParamKey, value)
+		}
+		if enabled && !supported {
+			return false, merr.WrapErrParameterInvalidMsg("%s=true is not supported for this %s request", enableReduceStreamParamKey, op)
+		}
+		return enabled, nil
+	}
+	return paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool() && supported, nil
+}
 
 func (t *SearchTask) supportsStreamingReduce() bool {
 	if paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() < 1 {

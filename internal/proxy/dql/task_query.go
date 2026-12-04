@@ -1041,7 +1041,11 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 		PreferredNodes: t.preferredNodes,
 	}
 	cfg := &paramtable.Get().ProxyCfg
-	if cfg.EnableReduceStream.GetAsBool() && !t.reQuery && queryutil.SupportsQueryReduceStream(t.RetrieveRequest) {
+	enableStream, err := resolveReduceStreamEnabled(t.request.GetQueryParams(), !t.reQuery && queryutil.SupportsQueryReduceStream(t.RetrieveRequest), "Query")
+	if err != nil {
+		return err
+	}
+	if enableStream {
 		return t.executeQueryStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
 	}
 	// Only the unary callback publishes through shardclient.CommitAttempt.

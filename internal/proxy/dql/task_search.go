@@ -1394,7 +1394,11 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		StatsClass:     "search/" + t.ConsistencyLevel.String(),
 	}
 	cfg := &paramtable.Get().ProxyCfg
-	if cfg.EnableReduceStream.GetAsBool() && t.supportsStreamingReduce() {
+	enableStream, err := resolveReduceStreamEnabled(t.request.GetSearchParams(), t.supportsStreamingReduce(), "Search")
+	if err != nil {
+		return err
+	}
+	if enableStream {
 		return t.executeSearchStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
 	}
 	// Only the unary callback publishes through shardclient.CommitAttempt.
