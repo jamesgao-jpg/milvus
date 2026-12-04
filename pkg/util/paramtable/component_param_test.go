@@ -17,12 +17,14 @@
 package paramtable
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -31,6 +33,64 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
+
+func TestSearchFanoutPoolSizeRatio(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.CommonCfg
+	fanout := &params.QueryNodeCfg.SearchFanoutPoolSizeRatio
+	assert.Equal(t, "queryNode.segcore.searchFanoutPoolSizeRatio", fanout.Key)
+	assert.Equal(t, float64(2), fanout.GetAsFloat())
+	require.NoError(t, params.Save(cfg.MiddlePriorityThreadCoreCoefficient.Key, "8"))
+	require.NoError(t, params.Save(cfg.ThreadPoolMaxThreadsSize.Key, "1"))
+	require.NoError(t, params.Save(params.QueryNodeCfg.CGOPoolSizeRatio.Key, "3"))
+	assert.Equal(t, float64(2), fanout.GetAsFloat())
+	require.NoError(t, params.Save(fanout.Key, "3.5"))
+	assert.Equal(t, 3.5, fanout.GetAsFloat())
+	assert.Equal(t, "8", cfg.MiddlePriorityThreadCoreCoefficient.GetValue())
+	assert.Equal(t, "1", cfg.ThreadPoolMaxThreadsSize.GetValue())
+	assert.Equal(t, "3", params.QueryNodeCfg.CGOPoolSizeRatio.GetValue())
+}
+
+func TestSearchFanoutPoolSizeRatioValidation(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+	defer patch.UnPatch()
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	key := "queryNode.segcore.searchFanoutPoolSizeRatio"
+	require.NoError(t, base.Save(key, "NaN"))
+	params.Init(base)
+	fanout := &params.QueryNodeCfg.SearchFanoutPoolSizeRatio
+	assert.Equal(t, float64(DefaultSearchFanoutPoolSizeRatio), fanout.GetAsFloat())
+
+	for _, tc := range []struct {
+		value string
+		want  float64
+	}{
+		{"0.1", 0.1},
+		{"3.5", 3.5},
+		{"1e-20", 1e-20},
+		{"1073741760", 1073741760}, // Largest safe float32 ratio with two cores.
+		{"1073741823.5", 2},        // Rounds up to an overflowing float32 worker count.
+		{"2147483647", 2},
+		{"1e100", 2},
+		{"NaN", 2},
+		{"+Inf", 2},
+		{"-Inf", 2},
+		{"0", 2},
+		{"-1", 2},
+		{"1e-50", 2}, // Underflows to zero at the C.float boundary.
+		{"invalid", 2},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			require.NoError(t, params.Save(key, tc.value))
+			assert.Equal(t, tc.want, fanout.GetAsFloat())
+		})
+	}
+}
 
 func TestDataNodeConcurrencyAndImportMemoryFallbacks(t *testing.T) {
 	params := &ComponentParam{}
@@ -215,6 +275,8 @@ func TestExprCacheConfig(t *testing.T) {
 		fallback int
 	}{
 		{&params.ExprParseCacheMaxEntries, 1024},
+		{&params.ExprParseCacheMaxBytes, 67108864},
+		{&params.ExprParseCacheMaxEntryBytes, 8388608},
 	} {
 		t.Run(tc.item.Key, func(t *testing.T) {
 			require.Equal(t, tc.fallback, tc.item.GetAsInt())
@@ -307,6 +369,113 @@ func TestMembershipFilterSizeFallbackKeys(t *testing.T) {
 		assert.Equal(t, int64(64*1024*1024), params.ProxyCfg.MaxMembershipFilterSize.GetAsInt64())
 		assert.Equal(t, int64(128*1024*1024), params.ProxyCfg.MaxMembershipFilterPlanSize.GetAsInt64())
 	})
+}
+
+func TestComponentParam_StorageTalonParams(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	assert.Empty(t, params.CommonCfg.TalonNamespace())
+	require.NoError(t, params.Save("common.cloud.clusterId", "cluster-1"))
+	for _, tc := range []struct{ instanceType, classType, want string }{
+		{"", "", "others"},
+		{"Dedicated", "Tiered", "Tiered"},
+		{"VectorLake", "Standard", "VectorLake"},
+		{"Tiered", "VectorLake", "others"},
+		{"VectorLake", "Tiered", "VectorLake"},
+	} {
+		require.NoError(t, params.Save("common.cloud.instanceType", tc.instanceType))
+		require.NoError(t, params.Save("common.cloud.classType", tc.classType))
+		assert.Equal(t, "cluster-1-"+tc.want+"-all", params.CommonCfg.TalonNamespace(),
+			"instanceType=%q, classType=%q", tc.instanceType, tc.classType)
+	}
+	require.NoError(t, params.Reset("common.cloud.clusterId"))
+	assert.Empty(t, params.CommonCfg.TalonNamespace())
+	assert.False(t, params.CommonCfg.StorageTalonEnableForExternalTable.GetAsBool())
+	assert.Equal(t, uint32(524288), params.CommonCfg.StorageTalonSmallReadThreshold.GetAsUint32())
+	for _, tc := range []struct {
+		item    *ParamItem
+		valid   string
+		want    uint32
+		invalid []string
+	}{
+		{&params.CommonCfg.StorageTalonMode, "2", 2, []string{"-1", "3", "4294967296", "invalid"}},
+		{&params.CommonCfg.StorageTalonSmallReadThreshold, "65536", 65536, []string{"0", "1048577", "4294967296"}},
+		{&params.CommonCfg.StorageTalonBlockSize, "8388608", 8388608, []string{"0", "-1", "4294967296"}},
+		{&params.CommonCfg.StorageTalonMaxIdlePerAddr, "32", 32, []string{"0", "-1", "4294967296"}},
+	} {
+		t.Run(tc.item.Key, func(t *testing.T) {
+			require.NoError(t, params.Save(tc.item.Key, tc.valid))
+			assert.Equal(t, tc.want, tc.item.GetAsUint32())
+			for _, invalid := range tc.invalid {
+				require.NoError(t, params.Save(tc.item.Key, invalid))
+				assert.Panics(t, func() { tc.item.GetAsUint32() }, invalid)
+			}
+			require.NoError(t, params.Reset(tc.item.Key))
+		})
+	}
+}
+
+func TestComponentParam_StorageTalonEnabledStages(t *testing.T) {
+	t.Run("yaml_list", func(t *testing.T) {
+		for _, tc := range []struct {
+			stages string
+			mask   uint32
+		}{{"load_open", 1}, {"manifest", 2}, {"load_open, manifest", 3}} {
+			t.Run(tc.stages, func(t *testing.T) {
+				dir := t.TempDir()
+				t.Setenv("MILVUSCONF", dir)
+				file := filepath.Join(dir, "talon.yaml")
+				require.NoError(t, os.WriteFile(file, []byte("common:\n  storage:\n    talon:\n      enabledStages: ["+tc.stages+"]\n"), 0o600))
+				params := &ComponentParam{}
+				params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"talon.yaml"})))
+				assert.Equal(t, tc.mask, params.CommonCfg.StorageTalonEnabledStages.GetAsUint32())
+			})
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		stages string
+		mask   uint32
+		suffix string
+	}{
+		{name: "default", mask: ^uint32(0), suffix: "all"},
+		{name: "all", stages: "all", mask: ^uint32(0), suffix: "all"},
+		{name: "load_open", stages: "load_open", mask: 1, suffix: "meta"},
+		{name: "trimmed", stages: " load_open ", mask: 1, suffix: "meta"},
+		{name: "repeated", stages: "load_open,load_open", mask: 1, suffix: "meta"},
+		{name: "manifest", stages: "manifest", mask: 2, suffix: "meta"},
+		{name: "combined", stages: "load_open,manifest", mask: 3, suffix: "meta"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+			if tc.stages != "" {
+				require.NoError(t, base.Save("common.storage.talon.enabledStages", tc.stages))
+			}
+			params := &ComponentParam{}
+			params.Init(base)
+			assert.Equal(t, tc.mask, params.CommonCfg.StorageTalonEnabledStages.GetAsUint32())
+			require.NoError(t, params.Save("common.cloud.instanceType", "dedicated"))
+			require.NoError(t, params.Save("common.cloud.classType", "standard"))
+			assert.Empty(t, params.CommonCfg.TalonNamespace())
+			require.NoError(t, params.Save("common.cloud.clusterId", "cluster-1"))
+			assert.Equal(t, "cluster-1-others-"+tc.suffix, params.CommonCfg.TalonNamespace())
+			// Parsing the stage policy must not rewrite the mode that is sent
+			// alongside it in StorageConfig.
+			for _, mode := range []uint32{0, 1, 2} {
+				require.NoError(t, params.Save(params.CommonCfg.StorageTalonMode.Key, fmt.Sprint(mode)))
+				assert.Equal(t, mode, params.CommonCfg.StorageTalonMode.GetAsUint32())
+			}
+		})
+	}
+	for _, invalid := range []string{"", " ", "unknown", "1", "all,load_open", "load_open,all", "all,all", "load_open,", ",load_open"} {
+		t.Run("invalid_"+invalid, func(t *testing.T) {
+			base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+			require.NoError(t, base.Save("common.storage.talon.enabledStages", invalid))
+			assert.PanicsWithValue(t,
+				fmt.Sprintf("invalid common.storage.talon.enabledStages: %q", invalid),
+				func() { (&ComponentParam{}).Init(base) })
+		})
+	}
 }
 
 func TestComponentParam_TieredLazyColumnGroupEnabled(t *testing.T) {
@@ -1034,6 +1203,7 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 1024, Params.MaxImportJobNum.GetAsInt())
 		assert.Equal(t, true, Params.WaitForIndex.GetAsBool())
 		assert.Equal(t, false, Params.ImportInReplicatingCluster.GetAsBool())
+		assert.Equal(t, false, Params.EnableImportV3.GetAsBool())
 		assert.Equal(t, false, Params.EnableL0Import.GetAsBool())
 		assert.Equal(t, 4, Params.ImportFileNumPerSlot.GetAsInt())
 		assert.Equal(t, 160*1024*1024, Params.ImportMemoryLimitPerSlot.GetAsInt())
@@ -1096,6 +1266,18 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 100, Params.MaxSegmentsPerCopyTask.GetAsInt())
 		params.Save("dataCoord.import.maxSegmentsPerCopyTask", "200")
 		assert.Equal(t, 200, Params.MaxSegmentsPerCopyTask.GetAsInt())
+
+		assert.Equal(t, int64(8), Params.TaskResourceVectorIndexCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceAnalyzeCPU.GetAsInt64())
+		assert.Equal(t, int64(8), Params.TaskResourceClusteringCompactionCPU.GetAsInt64())
+		assert.Equal(t, int64(1), Params.TaskResourceDefaultCPU.GetAsInt64())
+		assert.Equal(t, 2.0, Params.TaskResourceIndexMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceStatsMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceL0CompactionMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceAnalyzeMemoryFactor.GetAsFloat())
+		assert.Equal(t, 2.0, Params.TaskResourceImportMemoryFactor.GetAsFloat())
+		assert.Equal(t, int64(64)<<20, Params.TaskResourceMinTaskMemory.GetAsSize())
+		assert.Equal(t, int64(1)<<30, Params.TaskResourceExternalRefreshMemory.GetAsSize())
 	})
 
 	t.Run("test dataNodeConfig", func(t *testing.T) {
@@ -1259,6 +1441,7 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 2*time.Second, params.StreamingCfg.DelegatorEmptyTimeTickMaxFilterInterval.GetAsDurationByParse())
 		assert.Equal(t, 1*time.Second, params.StreamingCfg.FlushEmptyTimeTickMaxFilterInterval.GetAsDurationByParse())
 		assert.Equal(t, 0, params.StreamingCfg.WALBalancerExpectedInitialStreamingNodeNum.GetAsInt())
+		assert.Equal(t, 0, params.StreamingCfg.WALBalancerExpectedStreamingNodeNumPerRG.GetAsInt())
 
 		// wal rate limit
 		assert.Equal(t, int64(20*1024*1024), params.StreamingCfg.WALRateLimitDefaultBurst.GetAsSize())

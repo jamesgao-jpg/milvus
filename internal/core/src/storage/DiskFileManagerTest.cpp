@@ -1508,6 +1508,43 @@ TEST_F(DiskAnnFileManagerTest, CacheOptFieldToDiskOnlyOneCategory) {
     }
 }
 
+TEST_F(DiskAnnFileManagerTest, CacheSparseRawDataKeepsLargestBatchDimension) {
+    const auto type = DataType::VECTOR_SPARSE_U32_F32;
+    FieldDataMeta field_meta = {1, 2, 3, 100};
+    IndexMeta index_meta = {3, 100, 1000, 1, "test", "sparse", type, 0};
+    DiskFileManagerImpl manager(
+        storage::FileManagerContext(field_meta, index_meta, cm_, fs_));
+    std::vector<std::string> paths;
+    for (const uint32_t batch_dim : {17U, 4097U, 33U, 9U}) {
+        knowhere::sparse::SparseRow<float> row(1);
+        row.set_at(0, batch_dim - 1, 1.0f);
+        auto data = storage::CreateFieldData(type, DataType::NONE, false, 1);
+        data->FillFieldData(&row, 1);
+        auto payload_reader = std::make_shared<storage::PayloadReader>(data);
+        storage::InsertData insert(payload_reader);
+        insert.SetFieldDataMeta(field_meta);
+        insert.SetTimestamps(0, 100);
+        auto bytes = insert.Serialize(storage::StorageType::Remote);
+        paths.push_back(TestLocalPath + "diskann/sparse_batches/" +
+                        std::to_string(paths.size()));
+        cm_->Write(paths.back(), bytes.data(), bytes.size());
+    }
+    milvus::Config config;
+    config[INSERT_FILES_KEY] = paths;
+    const auto cached =
+        manager.CacheRawDataToDisk<knowhere::sparse_u32_f32>(config);
+    EXPECT_EQ(cached.dim, 4097);
+    auto local = LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    uint32_t header[2] = {};
+    local->Read(cached.path, 0, header, sizeof(header));
+    EXPECT_EQ(header[0], paths.size());
+    EXPECT_EQ(header[1], 4097U);
+    local->Remove(cached.path);
+    for (const auto& path : paths) {
+        cm_->Remove(path);
+    }
+}
+
 TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskNullableVector) {
     const int64_t collection_id = 1;
     const int64_t partition_id = 2;
@@ -1697,21 +1734,21 @@ TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskNullableVector) {
                 std::string local_data_path;
                 if (vec_type.data_type == DataType::VECTOR_FLOAT) {
                     local_data_path =
-                        file_manager->CacheRawDataToDisk<float>(config);
+                        file_manager->CacheRawDataToDisk<float>(config).path;
                 } else if (vec_type.data_type == DataType::VECTOR_INT8) {
                     local_data_path =
-                        file_manager->CacheRawDataToDisk<int8_t>(config);
+                        file_manager->CacheRawDataToDisk<int8_t>(config).path;
                 } else if (vec_type.data_type == DataType::VECTOR_FLOAT16) {
                     local_data_path =
-                        file_manager->CacheRawDataToDisk<knowhere::fp16>(
-                            config);
+                        file_manager->CacheRawDataToDisk<knowhere::fp16>(config)
+                            .path;
                 } else if (vec_type.data_type == DataType::VECTOR_BFLOAT16) {
                     local_data_path =
-                        file_manager->CacheRawDataToDisk<knowhere::bf16>(
-                            config);
+                        file_manager->CacheRawDataToDisk<knowhere::bf16>(config)
+                            .path;
                 } else if (vec_type.data_type == DataType::VECTOR_BINARY) {
                     local_data_path =
-                        file_manager->CacheRawDataToDisk<uint8_t>(config);
+                        file_manager->CacheRawDataToDisk<uint8_t>(config).path;
                 }
 
                 ASSERT_FALSE(local_data_path.empty())
@@ -2108,7 +2145,8 @@ TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskValidDataFile) {
     config[INSERT_FILES_KEY] = std::vector<std::string>{insert_file_path};
     config[index::VALID_DATA_PATH_KEY] = valid_data_path;
 
-    auto local_data_path = file_manager->CacheRawDataToDisk<float>(config);
+    auto cached_data = file_manager->CacheRawDataToDisk<float>(config);
+    const auto& local_data_path = cached_data.path;
     ASSERT_FALSE(local_data_path.empty());
 
     auto local_chunk_manager =
@@ -2127,6 +2165,11 @@ TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskValidDataFile) {
     std::vector<uint8_t> read_bitmap(bitmap_size);
     local_chunk_manager->Read(
         valid_data_path, sizeof(uint64_t), read_bitmap.data(), bitmap_size);
+
+    EXPECT_EQ(cached_data.rows, valid_count);
+    EXPECT_EQ(cached_data.dim, dim);
+    EXPECT_EQ(cached_data.valid_data_count, read_total_num_rows);
+    EXPECT_EQ(cached_data.validity, read_bitmap);
 
     // Verify bitmap content
     for (int64_t i = 0; i < num_rows; ++i) {
@@ -2768,8 +2811,11 @@ TEST_F(DiskAnnFileManagerTest, CacheRawDataToDiskNoValidDataForNonNullable) {
     config[INSERT_FILES_KEY] = std::vector<std::string>{insert_file_path};
     config[index::VALID_DATA_PATH_KEY] = valid_data_path;
 
-    auto local_data_path = file_manager->CacheRawDataToDisk<float>(config);
+    auto cached_data = file_manager->CacheRawDataToDisk<float>(config);
+    const auto& local_data_path = cached_data.path;
     ASSERT_FALSE(local_data_path.empty());
+    EXPECT_EQ(cached_data.valid_data_count, 0);
+    EXPECT_TRUE(cached_data.validity.empty());
 
     auto local_chunk_manager =
         LocalChunkManagerSingleton::GetInstance().GetChunkManager();

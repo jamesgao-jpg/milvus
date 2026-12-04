@@ -718,7 +718,8 @@ func (s *LBPolicySuite) TestExecuteWithRetryInputErrorSkipsBlacklist() {
 }
 
 // TestExecuteWithRetryCallerTermination distinguishes caller cancellation from
-// deadline expiry and errors returned while the caller context remains active.
+// deadline expiry after dispatch and errors returned with an active caller.
+// Local expiry during GetClient must not blacklist a node that received no RPC.
 func (s *LBPolicySuite) TestExecuteWithRetryCallerTermination() {
 	for _, stage := range []string{"GetClient", "Exec"} {
 		for _, tc := range []struct {
@@ -783,7 +784,7 @@ func (s *LBPolicySuite) TestExecuteWithRetryCallerTermination() {
 				s.Error(err)
 				s.ErrorIs(err, tc.resultErr)
 				s.Equal(tc.contextErr, ctx.Err())
-				if tc.contextErr == context.Canceled {
+				if tc.contextErr == context.Canceled || (stage == "GetClient" && tc.contextErr == context.DeadlineExceeded) {
 					s.Equal(1, clientCount)
 					if stage == "Exec" {
 						s.Equal(1, execCount)
@@ -1508,6 +1509,47 @@ func (s *LBPolicySuite) TestExecuteWithRetryUnscopedKeepsTheExecError() {
 	s.ErrorIs(err, merr.ErrSegmentNotLoaded, "unscoped, the exec error still wins over a later retriable selection error")
 	s.False(merr.IsRetryableErr(err))
 	s.NotErrorIs(err, merr.ErrServiceUnavailable)
+}
+
+func (s *LBPolicySuite) TestExecuteCancelsSiblingStreamAfterRetry() {
+	parent, expire := context.WithTimeout(context.Background(), 5*time.Second)
+	defer expire()
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	s.lbPolicy.retryOnReplica = 1
+	s.mgr.EXPECT().GetShardLeaderList(mock.Anything, s.dbName, s.collectionName, s.collectionID, true).Return(s.channels, nil)
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, mock.Anything).Return(s.nodes, nil)
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, nodes []int64, _ int64) (int64, error) {
+		return nodes[0], nil
+	})
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	siblingOpened := make(chan struct{})
+	failure := merr.WrapErrParameterInvalidMsg("invalid Search request")
+	attempts := 0
+	err := s.lbPolicy.Execute(ctx, CollectionWorkLoad{
+		Db: s.dbName, CollectionName: s.collectionName, CollectionID: s.collectionID, Nq: 1,
+		CancelOnFailure: cancel,
+		Exec: func(ctx context.Context, _ UniqueID, _ types.QueryNodeClient, channel string) error {
+			if channel == s.channels[1] {
+				close(siblingOpened)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			<-siblingOpened
+			attempts++
+			if attempts == 1 {
+				return merr.WrapErrServiceUnavailable("leader is not ready")
+			}
+			return failure
+		},
+	})
+	s.Require().Error(err)
+	s.ErrorIs(context.Cause(ctx), failure)
+	s.NoError(parent.Err(), "sibling stops before the caller's deadline")
+	s.Equal(2, attempts, "one channel can retry without canceling its sibling")
 }
 
 // TestExecuteOneChannelScopedPrePassRetriesTransientErrors pins that the
