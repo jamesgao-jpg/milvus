@@ -34,6 +34,7 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -73,6 +74,7 @@ type managedGroupByReduceStream struct {
 	firstChunkSent        bool
 	strictPhase1Supported bool
 	strictPhase1Truncated *atomic.Bool
+	emittedChunks         atomic.Int64
 	releaseOnce           sync.Once
 	releaseFn             func()
 }
@@ -90,6 +92,7 @@ func (s *managedGroupByReduceStream) Recv() (*internalpb.SearchResults, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.emittedChunks.Add(1)
 	if !s.firstChunkSent {
 		s.firstChunkSent = true
 		if len(s.channelsMvcc) > 0 {
@@ -503,6 +506,7 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 
 	children := make([]searchreducestream.ReduceStream, len(pinned))
 	var anyPhase1Truncated atomic.Bool
+	var pullCalls, pulledCandidates, eofSegments atomic.Int64
 	reqID := ireq.GetBase().GetMsgID()
 	nq := ireq.GetNq()
 	serverID := node.GetNodeID()
@@ -517,16 +521,19 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 			SegmentIterator: reduce.NewSegmentIterator(
 				ctx,
 				func(pullCtx context.Context) (*internalpb.SearchResults, error) {
+					pullCalls.Add(1)
 					chunk, nextErr := leaf.iter.Next(pullCtx, minQueryIdx.Load())
 					if leaf.iter.Phase1Truncated() {
 						anyPhase1Truncated.Store(true)
 					}
 					if nextErr != nil {
 						if errors.Is(nextErr, io.EOF) {
+							eofSegments.Add(1)
 							return nil, io.EOF
 						}
 						return nil, nextErr
 					}
+					pulledCandidates.Add(chunk.PulledCount)
 					res := &internalpb.SearchResults{
 						Status:             merr.Success(),
 						Base:               &commonpb.MsgBase{SourceID: serverID},
@@ -577,7 +584,7 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 	for _, ch := range req.GetDmlChannels() {
 		channelsMvcc[ch] = ireq.GetMvccTimestamp()
 	}
-	return &managedGroupByReduceStream{
+	managed := &managedGroupByReduceStream{
 		inner:                 reducer,
 		tr:                    tr,
 		channelsMvcc:          channelsMvcc,
@@ -585,6 +592,22 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 		isRecallEvaluation:    ireq.GetIsRecallEvaluation(),
 		strictPhase1Supported: strictPhase1Active,
 		strictPhase1Truncated: &anyPhase1Truncated,
-		releaseFn:             cleanupScope,
-	}, true, nil
+	}
+	managed.releaseFn = func() {
+		mlog.Debug(ctx, "groupBy segment iterator stream done",
+			mlog.Int64("collectionID", collID),
+			mlog.Int64("msgID", reqID),
+			mlog.Int("segments", len(pinned)),
+			mlog.Int64("batchSize", batchSize),
+			mlog.Int64("pullCalls", pullCalls.Load()),
+			mlog.Int64("pulledCandidates", pulledCandidates.Load()),
+			mlog.Int64("eofSegments", eofSegments.Load()),
+			mlog.Int64("emittedChunks", managed.emittedChunks.Load()),
+			mlog.Bool("strictPhase1", strictPhase1Active),
+			mlog.Bool("phase1Truncated", anyPhase1Truncated.Load()),
+			mlog.Int64("elapsedMs", tr.ElapseSpan().Milliseconds()),
+		)
+		cleanupScope()
+	}
+	return managed, true, nil
 }

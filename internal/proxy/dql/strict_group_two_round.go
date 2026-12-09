@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/tidwall/gjson"
@@ -35,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -138,6 +140,7 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 		return t.executeSearchStreamAttempt(ctx, workload, pkType, chunkBytes, pullCredits)
 	}
 
+	round1Start := time.Now()
 	round1Ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -170,7 +173,31 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 		return false, err
 	}
 
-	allSupported := len(streams) > 0
+	var round1Ms, round2Ms int64
+	var lockedGroups, unfinishedCount int
+	var allSupported, reachedGroupLimit, anyTruncated bool
+	round2Action := "round1_failed"
+	defer func() {
+		mlog.Debug(ctx, "two-round strict group search done",
+			mlog.Int64("collectionID", t.GetCollectionID()),
+			mlog.Int64("topK", t.GetTopk()),
+			mlog.Int64("offset", t.GetOffset()),
+			mlog.Int64("groupSize", t.GetGroupSize()),
+			mlog.Bool("pullCredits", pullCredits),
+			mlog.Int("shards", len(streams)),
+			mlog.Int64("remoteChunksConsumed", countConsumedRemoteChunks(streams)),
+			mlog.Bool("allSupported", allSupported),
+			mlog.Bool("reachedGroupLimit", reachedGroupLimit),
+			mlog.Bool("anyTruncated", anyTruncated),
+			mlog.Int("lockedGroups", lockedGroups),
+			mlog.Int("unfinishedGroups", unfinishedCount),
+			mlog.Int64("round1Ms", round1Ms),
+			mlog.Int64("round2Ms", round2Ms),
+			mlog.String("round2Action", round2Action),
+		)
+	}()
+
+	allSupported = len(streams) > 0
 	for _, stream := range streams {
 		meta, ok := stream.(searchreducestream.StrictGroupPhase1Meta)
 		if !ok || !meta.StrictGroupPhase1Supported() {
@@ -185,6 +212,10 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 		// older/ineligible leaders already ran full local strict grouping. Consume
 		// Round 1 as a normal ReduceStream and skip Round 2.
 		result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes)))
+		round1Ms = time.Since(round1Start).Milliseconds()
+		if err == nil {
+			round2Action = "skip_unsupported"
+		}
 		if err == nil && t.resultBuf != nil {
 			t.resultBuf.Insert(result)
 		}
@@ -193,11 +224,11 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 
 	reducer := searchreducestream.NewStrictGroupPhase1ReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes))
 	round1Result, err := consumeSearchResultStream(ctx, reducer)
+	round1Ms = time.Since(round1Start).Milliseconds()
 	if err != nil {
 		return true, err
 	}
-	reachedGroupLimit := reducer.ReachedGroupLimit()
-	anyTruncated := false
+	reachedGroupLimit = reducer.ReachedGroupLimit()
 	for _, stream := range streams {
 		if meta, ok := stream.(searchreducestream.StrictGroupPhase1Meta); ok && meta.StrictGroupPhase1Truncated() {
 			anyTruncated = true
@@ -209,7 +240,14 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 	if err != nil {
 		return true, err
 	}
+	lockedGroups = len(lockedIndex)
+	unfinishedCount = len(unfinishedKeys)
 	if len(unfinishedKeys) == 0 || (!reachedGroupLimit && !anyTruncated) {
+		if len(unfinishedKeys) == 0 {
+			round2Action = "skip_all_filled"
+		} else {
+			round2Action = "skip_untruncated_eof"
+		}
 		if t.resultBuf != nil {
 			t.resultBuf.Insert(round1Result)
 		}
@@ -218,13 +256,18 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 
 	round2Plan, err := buildStrictGroupBackfillPlan(t.GetSerializedExprPlan(), t.GetGroupSize(), unfinishedKeys)
 	if err != nil {
+		round2Action = "round2_plan_failed"
 		return true, err
 	}
+	round2Start := time.Now()
 	round2Results, err := t.executeStrictGroupBackfill(ctx, workload, round2Plan, int64(len(unfinishedKeys)), round1Result.GetChannelsMvcc())
+	round2Ms = time.Since(round2Start).Milliseconds()
 	if err != nil {
 		if errors.Is(err, merr.ErrSegcoreUnsupported) {
+			round2Action = "fallback_batch"
 			return false, errFallbackTwoRoundStrictGroup
 		}
+		round2Action = "round2_failed"
 		return true, err
 	}
 
@@ -239,8 +282,10 @@ func (t *SearchTask) executeTwoRoundStrictGroupAttempt(
 		lockedIndex,
 	)
 	if err != nil {
+		round2Action = "round2_merge_failed"
 		return true, err
 	}
+	round2Action = "executed"
 	if t.resultBuf != nil {
 		t.resultBuf.Insert(merged)
 	}

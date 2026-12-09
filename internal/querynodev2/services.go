@@ -1078,6 +1078,26 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 			phase1Tracker,
 		)
 	}
+	tr := timerecord.NewTimeRecorder("searchStream")
+	chunksSent := 0
+	defer func() {
+		if gate != nil || worker || req.GetReq().GetGroupByFieldId() > 0 || len(req.GetReq().GetGroupByFieldIds()) > 0 {
+			mlog.Debug(streamCtx, "search stream finished",
+				mlog.Bool("worker", worker),
+				mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
+				mlog.Int64("msgID", req.GetReq().GetBase().GetMsgID()),
+				mlog.Bool("pullCredits", gate != nil),
+				mlog.Bool("pullStopped", gate.Stopped()),
+				mlog.Bool("strictPhase1", strictPhase1),
+				mlog.Int("chunksSent", chunksSent),
+				mlog.Int64("elapsedMs", tr.ElapseSpan().Milliseconds()),
+			)
+		}
+	}()
+	sendChunk := func(chunk *internalpb.SearchResults) error {
+		chunksSent++
+		return stream.Send(chunk)
+	}
 	headerSent := false
 	sendWithHeader := func(supported func() bool, chunk *internalpb.SearchResults) error {
 		if !headerSent {
@@ -1091,7 +1111,7 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 				}
 			}
 		}
-		return stream.Send(chunk)
+		return sendChunk(chunk)
 	}
 	setTruncatedTrailer := func(truncated bool) {
 		if strictPhase1 && truncated {
@@ -1141,7 +1161,7 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 			return status.Error(codes.Unimplemented, "partial-result Search requires Batch")
 		}
 		if !req.GetReq().GetIsAdvanced() || searchreducestream.CanStreamHybrid(req.GetReq()) {
-			send := stream.Send
+			send := sendChunk
 			if strictPhase1 {
 				send = func(chunk *internalpb.SearchResults) error {
 					return sendWithHeader(phase1Tracker.Supported, chunk)

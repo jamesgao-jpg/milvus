@@ -182,7 +182,25 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 	if stopOnGroupCount {
 		reducer.WithStopOnGroupCount()
 	}
+	emittedChunks := 0
 	defer func() {
+		if send != nil && (searchreducestream.PullCreditsEnabled(ctx) || req.GetReq().GetGroupByFieldId() > 0 || len(req.GetReq().GetGroupByFieldIds()) > 0) {
+			var remoteChunks int64
+			for _, s := range streams {
+				if counter, ok := s.(interface{ ReceivedChunks() int64 }); ok {
+					remoteChunks += counter.ReceivedChunks()
+				}
+			}
+			mlog.Debug(ctx, "delegator search stream reduce finished",
+				mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
+				mlog.Int64("msgID", req.GetReq().GetBase().GetMsgID()),
+				mlog.Int("workers", len(streams)),
+				mlog.Bool("pullCredits", searchreducestream.PullCreditsEnabled(ctx)),
+				mlog.Bool("stopOnGroupCount", stopOnGroupCount),
+				mlog.Int64("remoteWorkerChunksConsumed", remoteChunks),
+				mlog.Int("emittedChunks", emittedChunks),
+			)
+		}
 		if closeErr := reducer.Close(); closeErr != nil {
 			if err == nil {
 				err = closeErr
@@ -222,5 +240,6 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 		if err := send(chunk); err != nil {
 			return nil, err
 		}
+		emittedChunks++
 	}
 }
