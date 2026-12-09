@@ -4466,6 +4466,7 @@ type queryNodeConfig struct {
 	StrictGroupStrategy              ParamItem `refreshable:"true"`
 	StrictGroupPhase1CandidateWeight ParamItem `refreshable:"true"`
 	StrictGroupSkipRefine            ParamItem `refreshable:"true"`
+	GroupBySegmentIteratorBatchSize  ParamItem `refreshable:"true"`
 	SoPath                           ParamItem `refreshable:"false"`
 
 	// stats
@@ -4712,6 +4713,12 @@ func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
 		Doc: "Skip query-time refinement consistently in both phases of single-query strict grouping with group size greater than one. May reduce recall.",
 	}
 	p.StrictGroupSkipRefine.Init(base.mgr)
+	p.GroupBySegmentIteratorBatchSize = ParamItem{
+		Key:     "queryNode.groupBy.segmentIteratorBatchSize",
+		Version: "3.0.9", DefaultValue: "0", Export: true,
+		Doc: "Accepted hits per native pull for sealed indexed Search Group By segment iterators; zero disables lazy segment iteration.",
+	}
+	p.GroupBySegmentIteratorBatchSize.Init(base.mgr)
 	p.IDFPreload = ParamItem{
 		Key:          "queryNode.idfOracle.preload",
 		Version:      "2.6.8",

@@ -806,6 +806,41 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 	return result, nil
 }
 
+// OpenGroupBySegmentIterator opens a native GroupBySegmentIterator on a sealed
+// LocalSegment and keeps s.ptrLock pinned until the returned unpin callback is
+// called (after the iterator is closed).
+func (s *LocalSegment) OpenGroupBySegmentIterator(
+	ctx context.Context,
+	searchReq *segcore.SearchRequest,
+	fullTopK int64,
+	batchSize int64,
+) (*segcore.SearchSegmentIterator, func(), error) {
+	if s.segmentType != SegmentTypeSealed {
+		return nil, nil, merr.Wrap(merr.ErrSegcoreUnsupported, "group-by segment iterator supports sealed segments only")
+	}
+	if !s.ptrLock.PinIf(state.IsNotReleased) {
+		return nil, nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
+	}
+	iter, err := retrySegmentReadGate(
+		ctx,
+		s.segmentType,
+		func() (*segcore.SearchSegmentIterator, error) {
+			return segcore.OpenGroupBySegmentIterator(ctx, s.csegment, searchReq, fullTopK, batchSize)
+		},
+		waitSegmentReadGateRetry,
+	)
+	if err != nil {
+		s.ptrLock.Unpin()
+		return nil, nil, err
+	}
+	var unpinOnce sync.Once
+	return iter, func() {
+		unpinOnce.Do(func() {
+			s.ptrLock.Unpin()
+		})
+	}, nil
+}
+
 func (s *LocalSegment) retrieve(ctx context.Context, plan *segcore.RetrievePlan, log *mlog.Logger) (*segcore.RetrieveResult, error) {
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		// TODO: check if the segment is readable but not released. too many related logic need to be refactor.

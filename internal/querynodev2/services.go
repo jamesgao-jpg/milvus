@@ -19,6 +19,7 @@ package querynodev2
 import (
 	"context"
 	"fmt"
+	"io"
 	"strconv"
 	"sync"
 	"time"
@@ -1047,6 +1048,28 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 	}
 	var result *internalpb.SearchResults
 	if worker {
+		rs, used, openErr := node.openGroupBySearchSegmentsStream(stream.Context(), req, request.GetChunkBytes())
+		if openErr != nil {
+			return stream.Send(&internalpb.SearchResults{Status: merr.Status(openErr)})
+		}
+		if used {
+			defer rs.Close()
+			for {
+				chunk, recvErr := rs.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					return nil
+				}
+				if recvErr != nil {
+					if merr.IsMilvusError(recvErr) {
+						return stream.Send(&internalpb.SearchResults{Status: merr.Status(recvErr)})
+					}
+					return recvErr
+				}
+				if sendErr := stream.Send(chunk); sendErr != nil {
+					return sendErr
+				}
+			}
+		}
 		result, err = node.SearchSegments(stream.Context(), req)
 	} else {
 		if paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() < 1 {

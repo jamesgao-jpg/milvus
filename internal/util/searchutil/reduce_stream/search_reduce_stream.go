@@ -312,12 +312,17 @@ func SplitSearchResult(result *internalpb.SearchResults, nq, topK int64, chunkBy
 	return nil
 }
 
+type querySkipper interface {
+	SkipToQuery(queryIndex int64)
+}
+
 // OrderedReduceStream merges query-major Search results using 3.0's Batch
 // score/PK order. Each Recv resumes the merge and returns one output Chunk.
 type OrderedReduceStream struct {
 	recvMu                sync.Mutex                                      // Serializes Recv and Close cleanup.
 	childStreams          *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes children.
 	childBuffers          []orderedChildBuffer                            // One current Chunk per child.
+	querySkippers         []querySkipper                                  // Children notified when earlier queries finish.
 	nq                    int64                                           // Number of query vectors.
 	topK                  int64                                           // Candidate window per vector, in hits or distinct groups.
 	groupByFieldIDs       []int64                                         // For grouped Search, topK counts distinct keys instead of hits.
@@ -388,6 +393,11 @@ func NewReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, 
 	if s.groupByFieldIDs = info.GetGroupByFieldIds(); len(s.groupByFieldIDs) > 0 {
 		s.groupSize = max(1, request.GetGroupSize())
 		s.groups = make(map[uint64][]*searchGroup)
+	}
+	for _, stream := range streams {
+		if skipper, ok := stream.(querySkipper); ok {
+			s.querySkippers = append(s.querySkippers, skipper)
+		}
 	}
 	return s
 }
@@ -471,6 +481,11 @@ func (s *OrderedReduceStream) recvLocked() (*internalpb.SearchResults, error) {
 					data.FieldsData = typeutil.PrepareResultFieldData(decoded.FieldsData, 0)
 				}
 			}
+		} else if !s.dedupByPK || decoded != nil {
+			// Subsequent Chunks from lazy SegmentIterators can carry incremental
+			// storage scan costs; split Chunks carry zero after the first Chunk.
+			out.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
+			out.ScannedTotalBytes += chunk.GetScannedTotalBytes()
 		}
 		b.accept(decoded)
 		if b.data != nil && len(s.groupByFieldIDs) > 0 {
@@ -602,6 +617,12 @@ merge:
 		s.emitted, s.seen = 0, nil
 		clear(s.groups)
 		s.groupCount = 0
+		if q < int(s.nq)-1 {
+			nextQ := int64(q + 1)
+			for _, skipper := range s.querySkippers {
+				skipper.SkipToQuery(nextQ)
+			}
+		}
 	}
 	s.finished = s.query == int(s.nq)
 	if s.metadataSent && len(data.Scores) == 0 {

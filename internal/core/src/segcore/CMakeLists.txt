@@ -11,6 +11,9 @@
 
 
 add_source_at_current_directory_recursively()
+# search_segment_iterator_c.cpp defines translation-unit-local C API helpers.
+set_source_files_properties(search_segment_iterator_c.cpp
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 add_library(milvus_segcore OBJECT ${SOURCE_FILES})
 target_link_libraries(milvus_segcore PUBLIC milvus_conan_deps)
 
