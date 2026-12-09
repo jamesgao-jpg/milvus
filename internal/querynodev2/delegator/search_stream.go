@@ -46,6 +46,10 @@ func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest,
 	if err != nil || results == nil {
 		return err
 	}
+	if tracker := searchreducestream.StrictGroupPhase1TrackerFromContext(ctx); tracker != nil &&
+		paramtable.Get().QueryNodeCfg.StrictGroupStrategy.GetValue() == "per_group" {
+		tracker.SetSupported(true)
+	}
 	// An empty BM25 corpus can skip dispatch entirely. Preserve Batch's
 	// successful empty response rather than returning EOF without metadata.
 	info := reduce.NewReduceSearchResultInfo(req.GetReq().GetNq(), req.GetReq().GetTopk()).WithMetricType(req.GetReq().GetMetricType())
@@ -159,7 +163,25 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 	if send == nil {
 		chunkBytes = math.MaxInt
 	}
+	phase1Tracker := searchreducestream.StrictGroupPhase1TrackerFromContext(ctx)
+	stopOnGroupCount := false
+	if send != nil && phase1Tracker != nil &&
+		paramtable.Get().QueryNodeCfg.StrictGroupStrategy.GetValue() == "per_group" {
+		allSupported := true
+		for _, stream := range streams {
+			meta, ok := stream.(searchreducestream.StrictGroupPhase1Meta)
+			if !ok || !meta.StrictGroupPhase1Supported() {
+				allSupported = false
+				break
+			}
+		}
+		phase1Tracker.SetSupported(allSupported)
+		stopOnGroupCount = allSupported
+	}
 	reducer := searchreducestream.NewShardReduceStream(req.GetReq(), streams, pk.GetDataType(), paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(), chunkBytes)
+	if stopOnGroupCount {
+		reducer.WithStopOnGroupCount()
+	}
 	defer func() {
 		if closeErr := reducer.Close(); closeErr != nil {
 			if err == nil {
@@ -180,6 +202,14 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 		}
 		chunk, err := reducer.Recv()
 		if err == io.EOF {
+			if phase1Tracker != nil {
+				for _, stream := range streams {
+					if meta, ok := stream.(searchreducestream.StrictGroupPhase1Meta); ok && meta.StrictGroupPhase1Truncated() {
+						phase1Tracker.MarkTruncated()
+						break
+					}
+				}
+			}
 			return nil, nil
 		}
 		if err != nil {

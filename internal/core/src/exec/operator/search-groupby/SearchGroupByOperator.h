@@ -534,6 +534,18 @@ TryStrictGroupFilteredSearch(
     std::vector<size_t>& prefix,
     const segcore::SegmentReadSnapshot* snapshot = nullptr);
 
+void
+ExecuteStrictGroupBackfill(
+    milvus::OpContext* op_ctx,
+    const SearchInfo& info,
+    const segcore::SegmentInternalInterface& segment,
+    SearchResult* result,
+    std::vector<CompositeGroupKey>& groups,
+    std::vector<int64_t>& offsets,
+    std::vector<float>& distances,
+    std::vector<size_t>& prefix,
+    const segcore::SegmentReadSnapshot* snapshot = nullptr);
+
 }  // namespace exec
 }  // namespace milvus
 

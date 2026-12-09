@@ -334,6 +334,8 @@ type OrderedReduceStream struct {
 	maxOutputBytes        int64                                           // Limit on cumulative output field bytes, independent of Chunk size.
 	dedupByPK             bool                                            // Vchannel merge only: deduplicate PKs or (PK, element index).
 	preserveCandidates    bool                                            // Grouped Hybrid at Proxy: forward vchannel candidates in Batch order until EOF.
+	stopOnGroupCount      bool                                            // Strict group Round 1: stop as soon as topK distinct groups are discovered.
+	reachedGroupLimit     bool                                            // Set when stopOnGroupCount reached groupCount >= topK before EOF.
 	chunkBytes            int                                             // Output Chunk payload threshold.
 	query                 int                                             // Vector currently being merged.
 	emitted               int64                                           // Selected hits for this vector, including offset.
@@ -379,9 +381,34 @@ func (s *OrderedReduceStream) groupForHit(b *orderedChildBuffer, values []any) (
 }
 
 // WindowFull includes the groups before the offset. Grouped Hybrid at Proxy
-// has no cross-vchannel hit limit before fusion.
+// has no cross-vchannel hit limit before fusion. When stopOnGroupCount is set
+// (Round 1 strict_group_size), the window fills as soon as topK distinct
+// groups are locked.
 func (s *OrderedReduceStream) WindowFull(hits int64) bool {
-	return !s.preserveCandidates && hits >= s.topK*s.groupSize
+	if s.preserveCandidates {
+		return false
+	}
+	if s.stopOnGroupCount {
+		return s.groupCount >= s.topK
+	}
+	return hits >= s.topK*s.groupSize
+}
+
+// WithStopOnGroupCount configures a grouped OrderedReduceStream to stop as
+// soon as topK distinct groups are discovered (Round 1 strict_group_size).
+func (s *OrderedReduceStream) WithStopOnGroupCount() *OrderedReduceStream {
+	if len(s.groupByFieldIDs) > 0 && !s.preserveCandidates {
+		s.stopOnGroupCount = true
+	}
+	return s
+}
+
+// ReachedGroupLimit reports whether a stopOnGroupCount stream stopped because
+// groupCount reached topK (as opposed to draining all child streams to EOF).
+func (s *OrderedReduceStream) ReachedGroupLimit() bool {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return s.reachedGroupLimit
 }
 
 func NewReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
@@ -407,6 +434,10 @@ func NewShardReduceStream(request *internalpb.SearchRequest, streams []ReduceStr
 	s.dedupByPK = true
 	s.offset = 0
 	return s
+}
+
+func NewStrictGroupPhase1ReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
+	return NewReduceStream(request, streams, pkType, maxOutputBytes, chunkBytes).WithStopOnGroupCount()
 }
 
 func NewHybridGroupReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
@@ -571,6 +602,9 @@ merge:
 					if group.count == 0 {
 						s.groups[hash] = append(s.groups[hash], group)
 						s.groupCount++
+						if s.stopOnGroupCount && s.groupCount >= s.topK {
+							s.reachedGroupLimit = true
+						}
 					}
 					group.count++
 				}
@@ -610,7 +644,7 @@ merge:
 				(s.dedupByPK && s.numResults > 1)) {
 				return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", s.maxOutputBytes)
 			}
-			if chunkSize >= s.chunkBytes || (finalVector && !s.preserveCandidates && s.emitted == s.topK*s.groupSize) {
+			if chunkSize >= s.chunkBytes || (finalVector && s.WindowFull(s.emitted)) {
 				break merge
 			}
 		}

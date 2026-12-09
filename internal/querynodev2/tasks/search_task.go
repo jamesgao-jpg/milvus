@@ -19,8 +19,10 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -220,6 +222,14 @@ func (t *SearchTask) Execute() error {
 	defer segments.DeleteSearchResults(results)
 	if err != nil {
 		return err
+	}
+	if tracker := searchreducestream.StrictGroupPhase1TrackerFromContext(t.ctx); tracker != nil {
+		for _, r := range results {
+			if r != nil && r.StrictGroupPhase1Truncated() {
+				tracker.MarkTruncated()
+				break
+			}
+		}
 	}
 
 	// In filter-only mode, extract filter statistics and return early.
@@ -475,7 +485,9 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 	ratio := float64(after) / float64(pre)
 
 	// Check mergeable
-	if t.req.GetFilterOnly() != other.req.GetFilterOnly() ||
+	if isStrictGroupSingleRequestPlan(t.req.GetReq().GetSerializedExprPlan()) ||
+		isStrictGroupSingleRequestPlan(other.req.GetReq().GetSerializedExprPlan()) ||
+		t.req.GetFilterOnly() != other.req.GetFilterOnly() ||
 		t.req.GetEnableExprCache() != other.req.GetEnableExprCache() ||
 		t.req.GetReq().GetDbID() != other.req.GetReq().GetDbID() ||
 		t.req.GetReq().GetCollectionID() != other.req.GetReq().GetCollectionID() ||
@@ -490,6 +502,11 @@ func (t *SearchTask) canMerge(other *SearchTask) bool {
 	}
 
 	return true
+}
+
+func isStrictGroupSingleRequestPlan(serializedPlan []byte) bool {
+	return bytes.Contains(serializedPlan, []byte(common.StrictGroupPhase1OnlyKey)) ||
+		bytes.Contains(serializedPlan, []byte(common.StrictGroupBackfillKey))
 }
 
 // absorb adds other, which must be a standalone task, to this group without

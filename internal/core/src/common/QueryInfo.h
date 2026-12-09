@@ -28,6 +28,11 @@ namespace milvus {
 
 enum class StrictGroupStrategy { Original, PerGroup };
 
+struct StrictGroupBackfillInfo {
+    int64_t per_group_topk_{0};
+    knowhere::Json keys_;
+};
+
 struct SearchIteratorV2Info {
     std::string token = "";
     uint32_t batch_size = 0;
@@ -51,6 +56,8 @@ struct SearchInfo {
     StrictGroupStrategy strict_group_strategy_{StrictGroupStrategy::PerGroup};
     int64_t strict_group_phase1_candidate_weight_{0};
     bool strict_group_skip_refine_{false};
+    bool strict_group_phase1_only_{false};
+    std::optional<StrictGroupBackfillInfo> strict_group_backfill_{std::nullopt};
 
     int64_t round_decimal_{0};
     FieldId field_id_;

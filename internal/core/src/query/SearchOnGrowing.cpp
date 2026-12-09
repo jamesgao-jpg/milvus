@@ -166,10 +166,16 @@ SearchOnGrowing(const segcore::SegmentGrowingImpl& segment,
                 milvus::OpContext* op_context,
                 SearchResult& search_result) {
     const auto* segment_ptr = &segment;
-    auto register_vector_search_provider = [&] {
-        if (!search_result.allow_filtered_vector_search_ ||
-            !CanUseStrictGroupSearch(info, num_queries) ||
-            !search_result.vector_iterators_.has_value()) {
+    auto register_vector_search_provider = [&](bool backfill_mode = false) {
+        if (!search_result.allow_filtered_vector_search_) {
+            return;
+        }
+        if (backfill_mode) {
+            if (!CanUseStrictGroupBackfill(info, num_queries)) {
+                return;
+            }
+        } else if (!CanUseStrictGroupSearch(info, num_queries) ||
+                   !search_result.vector_iterators_.has_value()) {
             return;
         }
         search_result.SetVectorSearchProvider(
@@ -219,6 +225,16 @@ SearchOnGrowing(const segcore::SegmentGrowingImpl& segment,
                "[SearchOnGrowing]Data type isn't vector type");
 
     auto topk = info.topk_;
+    if (info.strict_group_backfill_.has_value()) {
+        search_result.element_level_ = data_type == DataType::VECTOR_ARRAY &&
+                                       info.struct_element_offsets_ != nullptr;
+        search_result.total_nq_ = num_queries;
+        search_result.unity_topK_ = topk;
+        if (data_type != DataType::VECTOR_ARRAY) {
+            register_vector_search_provider(/*backfill_mode=*/true);
+        }
+        return;
+    }
     auto metric_type = info.metric_type_;
     auto round_decimal = info.round_decimal_;
 

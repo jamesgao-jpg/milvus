@@ -51,6 +51,16 @@ type testLeaderSearchStream struct {
 	closeSend func()
 	chunks    []*internalpb.SearchResults
 	err       error
+	header    metadata.MD
+	trailer   metadata.MD
+}
+
+func (s *testLeaderSearchStream) Header() (metadata.MD, error) {
+	return s.header, nil
+}
+
+func (s *testLeaderSearchStream) Trailer() metadata.MD {
+	return s.trailer
 }
 
 func TestSearchReduceStreamPartialResultUsesBatch(t *testing.T) {

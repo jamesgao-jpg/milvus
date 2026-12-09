@@ -40,6 +40,7 @@ typedef struct CSearchSegmentIteratorChunk {
     bool used_interim_index;
     bool is_first_chunk;
     bool eof;
+    bool phase1_truncated;
 } CSearchSegmentIteratorChunk;
 
 // Asynchronously opens a sealed, indexed Search Group By iterator on one

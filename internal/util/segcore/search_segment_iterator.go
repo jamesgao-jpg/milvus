@@ -32,6 +32,7 @@ import (
 	"io"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"google.golang.org/protobuf/proto"
@@ -46,8 +47,19 @@ import (
 // Callers must retain the underlying CSegment handle until Close returns, and
 // must serialize Next calls and join any in-flight Next before calling Close.
 type SearchSegmentIterator struct {
-	ptr       C.CSearchSegmentIterator
-	closeOnce sync.Once
+	ptr             C.CSearchSegmentIterator
+	closeOnce       sync.Once
+	phase1Truncated atomic.Bool
+}
+
+// Phase1Truncated reports whether any pull stopped early because the
+// strict_group_phase1_candidate_weight budget was exhausted before reaching
+// fullTopK local groups.
+func (it *SearchSegmentIterator) Phase1Truncated() bool {
+	if it == nil {
+		return false
+	}
+	return it.phase1Truncated.Load()
 }
 
 // SearchSegmentIteratorChunk is one decoded pull from a SearchSegmentIterator.
@@ -59,6 +71,7 @@ type SearchSegmentIteratorChunk struct {
 	TotalDataCnt       int64
 	UsedInterimIndex   bool
 	IsFirstChunk       bool
+	Phase1Truncated    bool
 }
 
 // OpenGroupBySegmentIterator opens a sealed, indexed non-strict Search Group By
@@ -155,6 +168,10 @@ func (it *SearchSegmentIterator) Next(ctx context.Context, minQueryIndex int64) 
 	}
 	defer C.DeleteSearchSegmentIteratorChunk(cChunk)
 
+	truncated := bool(cChunk.phase1_truncated)
+	if truncated {
+		it.phase1Truncated.Store(true)
+	}
 	if bool(cChunk.eof) {
 		return nil, io.EOF
 	}
@@ -174,6 +191,7 @@ func (it *SearchSegmentIterator) Next(ctx context.Context, minQueryIndex int64) 
 		TotalDataCnt:       int64(cChunk.total_data_cnt),
 		UsedInterimIndex:   bool(cChunk.used_interim_index),
 		IsFirstChunk:       bool(cChunk.is_first_chunk),
+		Phase1Truncated:    truncated,
 	}, nil
 }
 

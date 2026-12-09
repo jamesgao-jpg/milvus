@@ -2688,6 +2688,7 @@ type proxyConfig struct {
 	EnableReduceStream            ParamItem `refreshable:"true"`
 	ReduceStreamChunkBytes        ParamItem `refreshable:"true"`
 	EnableReduceStreamPullCredits ParamItem `refreshable:"true"`
+	EnableTwoRoundStrictGroup     ParamItem `refreshable:"true"`
 
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
@@ -2809,6 +2810,14 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.EnableReduceStreamPullCredits.Init(base.mgr)
+	p.EnableTwoRoundStrictGroup = ParamItem{
+		Key:          "proxy.reduceStream.enableTwoRoundStrictGroup",
+		Version:      "3.0.9",
+		DefaultValue: "false",
+		Doc:          "Enable Proxy-orchestrated two-round strict_group_size execution using streaming Phase 1 group discovery and targeted Phase 2 PerGroup backfill.",
+		Export:       true,
+	}
+	p.EnableTwoRoundStrictGroup.Init(base.mgr)
 
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",

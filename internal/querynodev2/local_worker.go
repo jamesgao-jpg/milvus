@@ -97,11 +97,20 @@ func (w *LocalWorker) SearchSegmentsStream(ctx context.Context, req *querypb.Sea
 	} else if used {
 		return stream, nil
 	}
+	var tracker *searchreducestream.StrictGroupPhase1Tracker
+	if searchreducestream.StrictGroupPhase1OnlyEnabled(ctx) {
+		tracker = searchreducestream.NewStrictGroupPhase1Tracker()
+		ctx = searchreducestream.WithStrictGroupPhase1Tracker(ctx, tracker)
+	}
 	resp, err := w.SearchSegments(ctx, req)
 	if err := merr.CheckRPCCall(resp, err); err != nil {
 		return nil, err
 	}
-	return &localReduceStream[internalpb.SearchResults]{result: resp}, nil
+	return &localReduceStream[internalpb.SearchResults]{
+		result:                resp,
+		strictPhase1Supported: tracker.Supported(),
+		strictPhase1Truncated: tracker.Truncated(),
+	}, nil
 }
 
 func (w *LocalWorker) QuerySegmentsReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32) (queryutil.ReduceStream, error) {
@@ -118,9 +127,19 @@ func (w *LocalWorker) QuerySegmentsReduceStream(ctx context.Context, req *queryp
 // localReduceStream delivers an in-process worker result directly without
 // spawning an InMemoryStreamer goroutine or splitting into sub-Chunks.
 type localReduceStream[T any] struct {
-	mu     sync.Mutex
-	result *T
-	closed bool
+	mu                    sync.Mutex
+	result                *T
+	closed                bool
+	strictPhase1Supported bool
+	strictPhase1Truncated bool
+}
+
+func (s *localReduceStream[T]) StrictGroupPhase1Supported() bool {
+	return s.strictPhase1Supported
+}
+
+func (s *localReduceStream[T]) StrictGroupPhase1Truncated() bool {
+	return s.strictPhase1Truncated
 }
 
 func (s *localReduceStream[T]) Recv() (*T, error) {

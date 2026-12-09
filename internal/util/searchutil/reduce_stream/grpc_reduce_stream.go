@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -139,9 +140,13 @@ func WaitPullCredit(ctx context.Context) error {
 // to the reduction. An older worker can still provide one complete unary result.
 func OpenWorkerSearchStream(ctx context.Context, client querypb.QueryNodeClient, req *querypb.SearchRequest, chunkBytes int32) (ReduceStream, error) {
 	pullCredits := PullCreditsEnabled(ctx)
+	strictPhase1 := StrictGroupPhase1OnlyEnabled(ctx)
 	rpcCtx, cancel := context.WithCancel(ctx)
 	if pullCredits {
 		rpcCtx = WithPullCredits(rpcCtx)
+	}
+	if strictPhase1 {
+		rpcCtx = WithStrictGroupPhase1Only(rpcCtx)
 	}
 	rpc, err := client.SearchSegmentsStream(rpcCtx)
 	if err == nil {
@@ -173,14 +178,36 @@ func OpenWorkerSearchStream(ctx context.Context, client querypb.QueryNodeClient,
 		cancel()
 		return nil, err
 	}
-	return &grpcReduceStream{rpc: rpc, first: first, cancel: cancel, pullCredits: pullCredits}, nil
+	phase1Supported := false
+	if rpc != nil && strictPhase1 {
+		if hdr, hdrErr := rpc.Header(); hdrErr == nil {
+			phase1Supported = HasStrictGroupPhase1SupportedHeader(hdr)
+		}
+	}
+	return &grpcReduceStream{
+		rpc:             rpc,
+		first:           first,
+		cancel:          cancel,
+		pullCredits:     pullCredits,
+		phase1Supported: phase1Supported,
+	}, nil
 }
 
 type grpcReduceStream struct {
-	rpc         querypb.QueryNode_SearchSegmentsStreamClient
-	first       *internalpb.SearchResults
-	cancel      context.CancelFunc
-	pullCredits bool
+	rpc             querypb.QueryNode_SearchSegmentsStreamClient
+	first           *internalpb.SearchResults
+	cancel          context.CancelFunc
+	pullCredits     bool
+	phase1Supported bool
+	phase1Truncated atomic.Bool
+}
+
+func (s *grpcReduceStream) StrictGroupPhase1Supported() bool {
+	return s.phase1Supported
+}
+
+func (s *grpcReduceStream) StrictGroupPhase1Truncated() bool {
+	return s.phase1Truncated.Load()
 }
 
 func (s *grpcReduceStream) TryRecv() (*internalpb.SearchResults, bool, error) {
@@ -206,7 +233,11 @@ func (s *grpcReduceStream) Recv() (*internalpb.SearchResults, error) {
 		// status error.
 		_ = s.rpc.Send(&querypb.SearchStreamRequest{})
 	}
-	return s.rpc.Recv()
+	chunk, err := s.rpc.Recv()
+	if errors.Is(err, io.EOF) && HasStrictGroupPhase1TruncatedTrailer(s.rpc.Trailer()) {
+		s.phase1Truncated.Store(true)
+	}
+	return chunk, err
 }
 
 func (s *grpcReduceStream) Close() error {

@@ -288,16 +288,21 @@ type gbRequestOpts struct {
 	groupByFieldIDs []int64
 	groupSize       int64
 	strictGroupSize bool
+	searchParams    string
 	outputFieldIDs  []int64
 	predicates      *planpb.Expr
 }
 
 func makeGBSearchRequest(t *testing.T, opts gbRequestOpts) *querypb.SearchRequest {
 	t.Helper()
+	searchParams := opts.searchParams
+	if searchParams == "" {
+		searchParams = `{"ef": 64}`
+	}
 	qi := &planpb.QueryInfo{
 		Topk:            opts.topK,
 		MetricType:      metric.L2,
-		SearchParams:    `{"ef": 64}`,
+		SearchParams:    searchParams,
 		GroupSize:       opts.groupSize,
 		StrictGroupSize: opts.strictGroupSize,
 	}
@@ -886,5 +891,144 @@ func TestGroupBySegmentIteratorEndToEndCGO(t *testing.T) {
 			require.False(t, used)
 			require.Nil(t, rs)
 		})
+	})
+
+	t.Run("StrictGroupTwoRoundEndToEndCGO", func(t *testing.T) {
+		defer setBatchSize("2")()
+
+		listener := bufconn.Listen(1 << 20)
+		grpcServer := grpc.NewServer()
+		querypb.RegisterQueryNodeServer(grpcServer, node)
+		go grpcServer.Serve(listener)
+		defer grpcServer.Stop()
+
+		conn, err := grpc.NewClient("passthrough:///querynode-phase3",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
+				return listener.DialContext(dialCtx)
+			}))
+		require.NoError(t, err)
+		defer conn.Close()
+		client := querypb.NewQueryNodeClient(conn)
+
+		// 1. Round 1 over gRPC with strict-group-phase1-only + pull credits on indexed segments.
+		round1Req := makeGBSearchRequest(t, gbRequestOpts{
+			segIDs:          []int64{seg1ID, seg2ID},
+			queries:         [][]float32{q0},
+			topK:            3,
+			groupByFieldIDs: []int64{gbFieldGrpI64},
+			groupSize:       3,
+			strictGroupSize: true,
+			outputFieldIDs:  []int64{gbFieldPayload},
+		})
+		round1Req.EnableExprCache = true
+		r1Ctx := searchreducestream.WithPullCredits(searchreducestream.WithStrictGroupPhase1Only(ctx))
+		r1Stream, err := searchreducestream.OpenWorkerSearchStream(r1Ctx, client, round1Req, 1)
+		require.NoError(t, err)
+		defer r1Stream.Close()
+
+		meta, ok := r1Stream.(searchreducestream.StrictGroupPhase1Meta)
+		require.True(t, ok)
+		require.True(t, meta.StrictGroupPhase1Supported(), "worker must send strict-group-phase1: supported header")
+
+		r1Data, _, _ := drainSearchStream(t, r1Stream)
+		require.NotNil(t, r1Data)
+		require.False(t, meta.StrictGroupPhase1Truncated())
+
+		gbField := reduce.FindGroupByFieldData(r1Data, gbFieldGrpI64, true)
+		require.NotNil(t, gbField)
+		gbIter := typeutil.GetDataIterator(gbField)
+		seenGroups := make(map[any]int)
+		for row := range r1Data.GetScores() {
+			seenGroups[reduce.NormalizeScalar(gbIter(row))]++
+		}
+		require.Equal(t, 3, len(seenGroups), "Round 1 must discover exactly topK=3 distinct groups")
+
+		// 2. Round 1 candidate-budget truncation trailer over gRPC (both lazy SegmentIterator and Batch fallback).
+		t.Run("truncation_trailer_lazy_and_batch", func(t *testing.T) {
+			// Load a 30-row sealed indexed segment and a 30-row sealed unindexed segment
+			// with only 2 distinct groups (100, 101). Request topK=5, groupSize=2,
+			// weight=1 -> phase1 budget = 10 (< 30 rows) while distinct groups = 2 < 5,
+			// so both lazy SegmentIterator and Batch MUST truncate and set the trailer.
+			truncRows := make([]gbTestRow, 30)
+			for i := range truncRows {
+				g := int64(100 + (i % 2))
+				truncRows[i] = gbTestRow{
+					pk:      4000 + int64(i),
+					grpI64:  gbInt64Ptr(g),
+					grpStr:  gbStringPtr(fmt.Sprintf("tg-%d", i%2)),
+					payload: fmt.Sprintf("trunc-%d", i),
+					vec:     makeGBVec(float32(i) * 0.1),
+				}
+			}
+			const (
+				seg4IdxID   = int64(104)
+				seg5UnidxID = int64(105)
+			)
+			_ = loadSealed(seg4IdxID, truncRows, true)
+			_ = loadSealed(seg5UnidxID, truncRows, false)
+			defer func() {
+				mgr.Segment.Remove(ctx, seg4IdxID, querypb.DataScope_All)
+				mgr.Segment.Remove(ctx, seg5UnidxID, querypb.DataScope_All)
+			}()
+
+			for _, tc := range []struct {
+				name   string
+				segIDs []int64
+			}{
+				{name: "lazy_indexed", segIDs: []int64{seg4IdxID}},
+				{name: "batch_unindexed", segIDs: []int64{seg5UnidxID}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					truncReq := makeGBSearchRequest(t, gbRequestOpts{
+						segIDs:          tc.segIDs,
+						queries:         [][]float32{q0},
+						topK:            5,
+						groupByFieldIDs: []int64{gbFieldGrpI64},
+						groupSize:       2,
+						strictGroupSize: true,
+						searchParams:    `{"ef": 64, "strict_group_strategy": "per_group", "strict_group_phase1_candidate_weight": 1}`,
+					})
+					tStream, err := searchreducestream.OpenWorkerSearchStream(searchreducestream.WithStrictGroupPhase1Only(ctx), client, truncReq, 1<<20)
+					require.NoError(t, err)
+					defer tStream.Close()
+					tMeta, ok := tStream.(searchreducestream.StrictGroupPhase1Meta)
+					require.True(t, ok)
+					require.True(t, tMeta.StrictGroupPhase1Supported())
+					_, _, _ = drainSearchStream(t, tStream)
+					require.True(t, tMeta.StrictGroupPhase1Truncated(), "exhausted phase1 budget must set strict-group-phase1-truncated trailer")
+				})
+			}
+		})
+
+		// 3. Round 2 unary SearchSegments with strict_group_backfill over both indexed and unindexed segments.
+		round2Req := makeGBSearchRequest(t, gbRequestOpts{
+			segIDs:          []int64{seg1ID, seg2ID, seg3ID},
+			queries:         [][]float32{q0},
+			topK:            3,
+			groupByFieldIDs: []int64{gbFieldGrpI64},
+			groupSize:       3,
+			strictGroupSize: true,
+			searchParams:    `{"ef": 64, "strict_group_strategy": "per_group", "strict_group_backfill": {"per_group_topk": 3, "keys": [10, 20, 99999]}}`,
+			outputFieldIDs:  []int64{gbFieldPayload},
+		})
+		round2Req.EnableExprCache = true
+		r2Resp, err := client.SearchSegments(ctx, round2Req)
+		require.NoError(t, err)
+		r2Data := decodeSearchResultsData(t, r2Resp)
+		require.NotNil(t, r2Data)
+
+		r2GB := reduce.FindGroupByFieldData(r2Data, gbFieldGrpI64, true)
+		require.NotNil(t, r2GB)
+		r2Iter := typeutil.GetDataIterator(r2GB)
+		r2Counts := make(map[int64]int)
+		for row := range r2Data.GetScores() {
+			g, ok := reduce.NormalizeScalar(r2Iter(row)).(int64)
+			require.True(t, ok)
+			r2Counts[g]++
+		}
+		assert.Equal(t, 3, r2Counts[10], "group 10 must be backfilled to group_size=3")
+		assert.Equal(t, 3, r2Counts[20], "group 20 must be backfilled to group_size=3")
+		assert.Zero(t, r2Counts[99999], "absent group 99999 must be skipped")
 	})
 }
