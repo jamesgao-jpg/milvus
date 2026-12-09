@@ -56,17 +56,18 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 	if err != nil {
 		return err
 	}
+	pullCredits := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.GetAsBool() && !t.GetIsAdvanced()
 	invalidate := func() {
 		if t.shardClientMgr != nil {
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
 	}
 	return runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
-		return t.executeSearchStreamAttempt(ctx, workload, pk.GetDataType(), chunkBytes)
+		return t.executeSearchStreamAttempt(ctx, workload, pk.GetDataType(), chunkBytes, pullCredits)
 	})
 }
 
-func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, pkType schemapb.DataType, chunkBytes int64) (bool, error) {
+func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, pkType schemapb.DataType, chunkBytes int64, pullCredits bool) (bool, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -76,6 +77,9 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 	// Serial overload failover only; openSearchStream does not publish via CommitAttempt.
 	workload.OverloadRetryable = true
 	workload.Exec = func(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
+		if pullCredits {
+			ctx = searchreducestream.WithPullCredits(ctx)
+		}
 		stream, err := t.openSearchStream(ctx, qn, nodeID, channel, int32(min(chunkBytes, math.MaxInt32)))
 		if err != nil {
 			return err
@@ -213,13 +217,17 @@ func consumeSearchResultStream(ctx context.Context, reducer *searchreducestream.
 
 func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeClient, nodeID int64, channel string, chunkBytes int32) (*grpcSearchStream, error) {
 	req := t.shardSearchRequest(nodeID, channel)
+	pullCredits := searchreducestream.PullCreditsEnabled(ctx)
 	ctx = retry.WithMaxAttemptsContext(ctx, 1)
 	rpcCtx, cancel := context.WithCancel(ctx)
+	if pullCredits {
+		rpcCtx = searchreducestream.WithPullCredits(rpcCtx)
+	}
 	rpc, err := qn.SearchStream(rpcCtx)
 	if err == nil {
 		err = rpc.Send(&querypb.SearchStreamRequest{Request: req, ChunkBytes: chunkBytes})
 	}
-	if err == nil {
+	if err == nil && !pullCredits {
 		err = rpc.CloseSend()
 	}
 	var first *internalpb.SearchResults
@@ -232,6 +240,7 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		// During a rolling upgrade, an older leader can serve its unary result.
 		cancel()
 		rpc = nil
+		pullCredits = false
 		first, err = qn.Search(ctx, req)
 	}
 	if err != nil {
@@ -257,7 +266,7 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		return nil, err
 	}
 	t.queryChannelsNode.Insert(channel, nodeID)
-	stream := &grpcSearchStream{rpc: rpc, first: first, cancel: cancel}
+	stream := &grpcSearchStream{rpc: rpc, first: first, cancel: cancel, pullCredits: pullCredits}
 	if rpc != nil && first.GetIsAdvanced() && first.GetCostAggregation() == nil {
 		// A streaming Hybrid leader sends per-sub-search Chunks before all
 		// sub-searches finish; its combined cost arrives in the trailing summary.
@@ -271,10 +280,11 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 // grpcSearchStream retains the first Chunk read inside the leader retry
 // callback. Once returned to the reducer, it never retries an individual RPC.
 type grpcSearchStream struct {
-	rpc        querypb.QueryNode_SearchStreamClient
-	first      *internalpb.SearchResults
-	cancel     context.CancelFunc
-	reportCost func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
+	rpc         querypb.QueryNode_SearchStreamClient
+	first       *internalpb.SearchResults
+	cancel      context.CancelFunc
+	pullCredits bool
+	reportCost  func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
 }
 
 func (s *grpcSearchStream) TryRecv() (*internalpb.SearchResults, bool, error) {
@@ -292,6 +302,12 @@ func (s *grpcSearchStream) TryRecv() (*internalpb.SearchResults, bool, error) {
 func (s *grpcSearchStream) Recv() (*internalpb.SearchResults, error) {
 	if chunk, ok, err := s.TryRecv(); ok {
 		return chunk, err
+	}
+	if s.pullCredits {
+		// Send an empty SearchStreamRequest doorbell (+1 credit). Ignore send
+		// errors (such as io.EOF on an older push-mode leader that already
+		// finished) so rpc.Recv() returns the authoritative chunk, EOF, or error.
+		_ = s.rpc.Send(&querypb.SearchStreamRequest{})
 	}
 	chunk, err := s.rpc.Recv()
 	if cost := chunk.GetCostAggregation(); err == nil && s.reportCost != nil && cost != nil {

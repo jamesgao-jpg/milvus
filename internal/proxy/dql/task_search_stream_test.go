@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -45,10 +46,11 @@ import (
 
 type testLeaderSearchStream struct {
 	grpc.ClientStream
-	ctx    context.Context
-	send   func(*querypb.SearchStreamRequest)
-	chunks []*internalpb.SearchResults
-	err    error
+	ctx       context.Context
+	send      func(*querypb.SearchStreamRequest)
+	closeSend func()
+	chunks    []*internalpb.SearchResults
+	err       error
 }
 
 func TestSearchReduceStreamPartialResultUsesBatch(t *testing.T) {
@@ -70,7 +72,12 @@ func (s *testLeaderSearchStream) Send(request *querypb.SearchStreamRequest) erro
 	return nil
 }
 
-func (s *testLeaderSearchStream) CloseSend() error { return nil }
+func (s *testLeaderSearchStream) CloseSend() error {
+	if s.closeSend != nil {
+		s.closeSend()
+	}
+	return nil
+}
 
 func (s *testLeaderSearchStream) Recv() (*internalpb.SearchResults, error) {
 	if err := s.ctx.Err(); err != nil {
@@ -752,5 +759,101 @@ func TestStreamSerialOverloadFailover(t *testing.T) {
 		collected := task.resultBuf.Collect()
 		require.Len(t, collected, 1)
 		require.Equal(t, []int64{9}, collected[0].GetIds().GetIntId().GetData())
+	})
+}
+
+func TestSearchStreamPullCreditsProxyToggle(t *testing.T) {
+	paramtable.Init()
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	})
+
+	t.Run("ordinary_search_pull_credits_enabled", func(t *testing.T) {
+		old := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue("true")
+		defer paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue(old)
+
+		qn, lb, mgr := mocks.NewMockQueryNodeClient(t), shardclient.NewMockLBPolicy(t), shardclient.NewMockShardClientManager(t)
+		var sent []*querypb.SearchStreamRequest
+		var closeSendCalls int
+		var sawPullMD []string
+		d1 := genSearchResultData(1, 2, []int64{1}, []float32{0.9})
+		d1.Topks = []int64{1}
+		d2 := genSearchResultData(1, 2, []int64{2}, []float32{0.8})
+		d2.Topks = []int64{1}
+		chunks := []*internalpb.SearchResults{
+			{Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 2, ResultData: d1},
+			{Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 2, ResultData: d2},
+		}
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			md, _ := metadata.FromOutgoingContext(rpcCtx)
+			sawPullMD = md.Get(searchreducestream.SearchStreamPullMetadataKey)
+			return &testLeaderSearchStream{
+				ctx: rpcCtx, chunks: chunks,
+				send:      func(req *querypb.SearchStreamRequest) { sent = append(sent, req) },
+				closeSend: func() { closeSendCalls++ },
+			}, nil
+		}).Once()
+		lb.EXPECT().UpdateCostMetrics(int64(1), mock.Anything).Once()
+
+		task := &SearchTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardClientMgr: mgr,
+			SearchRequest: &internalpb.SearchRequest{
+				Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 2,
+				SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+			},
+			request:           &milvuspb.SearchRequest{},
+			resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+			queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+		}
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			return w.Exec(ctx, 1, qn, "ch")
+		}).Once()
+		require.NoError(t, task.executeSearchStream(t.Context(), shardclient.CollectionWorkLoad{CollectionID: 7}, 1))
+
+		require.Equal(t, []string{"1"}, sawPullMD)
+		require.Zero(t, closeSendCalls, "pull-paced SearchStream must not call CloseSend on open")
+		require.Len(t, sent, 2, "expected opening message + 1 empty doorbell pull for Chunk 2")
+		require.NotNil(t, sent[0].GetRequest())
+		require.Nil(t, sent[1].GetRequest())
+		require.Zero(t, sent[1].GetChunkBytes())
+	})
+
+	t.Run("hybrid_search_stays_push_mode", func(t *testing.T) {
+		old := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue("true")
+		defer paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue(old)
+
+		qn, lb, mgr := mocks.NewMockQueryNodeClient(t), shardclient.NewMockLBPolicy(t), shardclient.NewMockShardClientManager(t)
+		var closeSendCalls int
+		var sawPullMD []string
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			md, _ := metadata.FromOutgoingContext(rpcCtx)
+			sawPullMD = md.Get(searchreducestream.SearchStreamPullMetadataKey)
+			return &testLeaderSearchStream{
+				ctx: rpcCtx,
+				chunks: []*internalpb.SearchResults{{
+					Status: merr.Success(), IsAdvanced: true,
+					CostAggregation: &internalpb.CostAggregation{},
+					SubResults:      []*internalpb.SubSearchResults{{ReqIndex: 0, NumQueries: 1, TopK: 1}},
+				}},
+				closeSend: func() { closeSendCalls++ },
+			}, nil
+		}).Once()
+		lb.EXPECT().UpdateCostMetrics(int64(1), mock.Anything).Once()
+
+		task := &SearchTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardClientMgr: mgr,
+			SearchRequest: &internalpb.SearchRequest{
+				Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 1, IsAdvanced: true,
+			},
+			request:           &milvuspb.SearchRequest{},
+			resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+			queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+		}
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			return w.Exec(ctx, 1, qn, "ch")
+		}).Once()
+		require.NoError(t, task.executeSearchStream(t.Context(), shardclient.CollectionWorkLoad{CollectionID: 7}, 1))
+		require.Empty(t, sawPullMD)
+		require.Equal(t, 1, closeSendCalls)
 	})
 }

@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -462,4 +463,110 @@ func TestDelegatorStreamUnavailableSegmentError(t *testing.T) {
 			require.Equal(t, tc.retryable, merr.IsRetryableErr(err))
 		})
 	}
+}
+
+type fakePullServerStream struct {
+	ctx   context.Context
+	pulls chan struct{}
+}
+
+func (s *fakePullServerStream) Context() context.Context { return s.ctx }
+
+func (s *fakePullServerStream) Recv() (*querypb.SearchStreamRequest, error) {
+	select {
+	case _, ok := <-s.pulls:
+		if !ok {
+			return nil, io.EOF
+		}
+		return &querypb.SearchStreamRequest{}, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
+}
+
+type countingSearchChunks struct {
+	chunks []*internalpb.SearchResults
+	pulls  *atomic.Int64
+}
+
+func (s *countingSearchChunks) Recv() (*internalpb.SearchResults, error) {
+	if len(s.chunks) == 0 {
+		return nil, io.EOF
+	}
+	s.pulls.Add(1)
+	next := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return next, nil
+}
+
+func (s *countingSearchChunks) Close() error { return nil }
+
+func (s *countingSearchChunks) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
+func TestDelegatorSearchStreamPullCreditsPropagatesToWorkers(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+	}}}
+	schemaPatch := mockey.Mock((*segments.Collection).Schema).Return(schema).Build()
+	defer schemaPatch.UnPatch()
+
+	inCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(searchreducestream.SearchStreamPullMetadataKey, "1"))
+	pullsCh := make(chan struct{})
+	gate := searchreducestream.NewPullGate(&fakePullServerStream{ctx: inCtx, pulls: pullsCh})
+	require.NotNil(t, gate)
+	ctx := searchreducestream.WithPullGate(inCtx, gate)
+
+	var workerPulls atomic.Int64
+	workerStream := &countingSearchChunks{
+		chunks: []*internalpb.SearchResults{
+			{
+				Status: merr.Success(), NumQueries: 1, TopK: 2, MetricType: "IP",
+				ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{0.9},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+				},
+			},
+			{
+				Status: merr.Success(), NumQueries: 1, TopK: 2, MetricType: "IP",
+				ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{0.8},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2}}}},
+				},
+			},
+		},
+		pulls: &workerPulls,
+	}
+	w := cluster.NewMockWorker(t)
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 2}}
+	w.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1)).RunAndReturn(func(wCtx context.Context, _ *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+		require.True(t, searchreducestream.PullCreditsEnabled(wCtx), "delegator must propagate pull credits to workers")
+		return workerStream, nil
+	}).Once()
+
+	sentCh := make(chan *internalpb.SearchResults, 4)
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(
+			ctx, req, 1, []subTask[*querypb.SearchRequest]{{worker: w, req: req, targetID: 1}},
+			func(chunk *internalpb.SearchResults) error {
+				sentCh <- chunk
+				return nil
+			},
+		)
+		doneCh <- err
+	}()
+
+	chunk1 := <-sentCh
+	require.Equal(t, []int64{1}, chunk1.GetResultData().GetIds().GetIntId().GetData())
+	// Delegator must NOT pull Chunk 2 from worker until Proxy grants a credit.
+	time.Sleep(25 * time.Millisecond)
+	require.Equal(t, int64(1), workerPulls.Load())
+
+	// Closing pullsCh simulates client EOF (early stop): delegator must exit cleanly without pulling Chunk 2.
+	close(pullsCh)
+	require.NoError(t, <-doneCh)
+	require.Equal(t, int64(1), workerPulls.Load())
 }

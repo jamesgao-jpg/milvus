@@ -1046,15 +1046,27 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 	if req.GetReq() == nil || len(req.GetDmlChannels()) != 1 || request.GetChunkBytes() <= 0 || (worker && req.GetReq().GetIsAdvanced()) || req.GetFilterOnly() {
 		return stream.Send(&internalpb.SearchResults{Status: merr.Status(merr.WrapErrServiceInternalMsg("invalid SearchStream request"))})
 	}
+	var gate *searchreducestream.PullGate
+	if !req.GetReq().GetIsAdvanced() {
+		gate = searchreducestream.NewPullGate(stream)
+	}
+	streamCtx := searchreducestream.WithPullGate(stream.Context(), gate)
+
 	var result *internalpb.SearchResults
 	if worker {
-		rs, used, openErr := node.openGroupBySearchSegmentsStream(stream.Context(), req, request.GetChunkBytes())
+		rs, used, openErr := node.openGroupBySearchSegmentsStream(streamCtx, req, request.GetChunkBytes())
 		if openErr != nil {
 			return stream.Send(&internalpb.SearchResults{Status: merr.Status(openErr)})
 		}
 		if used {
 			defer rs.Close()
 			for {
+				if waitErr := gate.Wait(); waitErr != nil {
+					if errors.Is(waitErr, io.EOF) {
+						return nil
+					}
+					return waitErr
+				}
 				chunk, recvErr := rs.Recv()
 				if errors.Is(recvErr, io.EOF) {
 					return nil
@@ -1070,18 +1082,18 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 				}
 			}
 		}
-		result, err = node.SearchSegments(stream.Context(), req)
+		result, err = node.SearchSegments(streamCtx, req)
 	} else {
 		if paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() < 1 {
 			return status.Error(codes.Unimplemented, "partial-result Search requires Batch")
 		}
 		if !req.GetReq().GetIsAdvanced() || searchreducestream.CanStreamHybrid(req.GetReq()) {
-			result, err = node.searchRequest(stream.Context(), req, request.GetChunkBytes(), stream.Send)
+			result, err = node.searchRequest(streamCtx, req, request.GetChunkBytes(), stream.Send)
 			if err == nil && result == nil {
 				return nil
 			}
 		} else {
-			result, err = node.Search(stream.Context(), req)
+			result, err = node.Search(streamCtx, req)
 		}
 	}
 	if err != nil {
@@ -1096,7 +1108,23 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 	if req.GetReq().GetIsAdvanced() {
 		err = searchreducestream.SplitHybridSearchResult(result, int(request.GetChunkBytes()), stream.Send)
 	} else {
-		err = searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(request.GetChunkBytes()), stream.Send)
+		errPullStopped := errors.New("search stream pull stopped")
+		send := stream.Send
+		if gate != nil {
+			send = func(chunk *internalpb.SearchResults) error {
+				if waitErr := gate.Wait(); waitErr != nil {
+					if errors.Is(waitErr, io.EOF) {
+						return errPullStopped
+					}
+					return waitErr
+				}
+				return stream.Send(chunk)
+			}
+		}
+		err = searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(request.GetChunkBytes()), send)
+		if errors.Is(err, errPullStopped) {
+			return nil
+		}
 	}
 	if merr.IsMilvusError(err) {
 		return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})

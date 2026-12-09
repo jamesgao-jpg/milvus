@@ -2685,8 +2685,9 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	EnableReduceStream            ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes        ParamItem `refreshable:"true"`
+	EnableReduceStreamPullCredits ParamItem `refreshable:"true"`
 
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
@@ -2800,6 +2801,14 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+	p.EnableReduceStreamPullCredits = ParamItem{
+		Key:          "proxy.reduceStream.enablePullCredits",
+		Version:      "3.0.9",
+		DefaultValue: "false",
+		Doc:          "Enable bidirectional pull pacing on SearchStream and SearchSegmentsStream so remote workers and delegators pause between Chunks.",
+		Export:       true,
+	}
+	p.EnableReduceStreamPullCredits.Init(base.mgr)
 
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",

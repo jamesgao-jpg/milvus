@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -51,6 +52,24 @@ func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest,
 	result, err := segments.ReduceSearchOnQueryNode(ctx, results, info)
 	if err != nil {
 		return err
+	}
+	if send != nil && searchreducestream.PullGateFromContext(ctx) != nil {
+		errPullStopped := errors.New("search stream pull stopped")
+		origSend := send
+		send = func(chunk *internalpb.SearchResults) error {
+			if waitErr := searchreducestream.WaitPullCredit(ctx); waitErr != nil {
+				if errors.Is(waitErr, io.EOF) {
+					return errPullStopped
+				}
+				return waitErr
+			}
+			return origSend(chunk)
+		}
+		if splitErr := searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(chunkBytes), send); errors.Is(splitErr, errPullStopped) {
+			return nil
+		} else {
+			return splitErr
+		}
 	}
 	return searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(chunkBytes), send)
 }
@@ -151,6 +170,14 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 		}
 	}()
 	for {
+		if send != nil {
+			if waitErr := searchreducestream.WaitPullCredit(ctx); waitErr != nil {
+				if errors.Is(waitErr, io.EOF) {
+					return nil, nil
+				}
+				return nil, waitErr
+			}
+		}
 		chunk, err := reducer.Recv()
 		if err == io.EOF {
 			return nil, nil
