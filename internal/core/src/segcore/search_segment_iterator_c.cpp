@@ -650,13 +650,27 @@ class GroupBySegmentIterator {
                 ? query::StrictGroupPhase1CandidateLimit(open_search_info)
                 : 0;
 
+        iter->iter_op_ctx_ = std::make_unique<OpContext>(
+            iter->iter_cancel_source_.getToken());
+        iter->iter_op_ctx_->runtime_load_priority =
+            milvus::proto::common::LoadPriority::HIGH;
+        iter->iter_op_ctx_->trace_span = open_ctx.trace_span;
+        milvus::Defer clear_open_span([&]() {
+            if (iter->iter_op_ctx_ != nullptr) {
+                iter->iter_op_ctx_->trace_span = nullptr;
+            }
+        });
+        folly::CancellationCallback open_cancel_cb(cancel_token, [&]() {
+            iter->iter_cancel_source_.requestCancellation();
+        });
+
         auto opened =
             sealed->OpenGroupByVectorIterators(iter->read_snapshot_,
                                                open_search_info,
                                                iter->query_blob_.data(),
                                                nq,
                                                iter->filter_bitset_,
-                                               &open_ctx);
+                                               iter->iter_op_ctx_.get());
         iter->used_interim_index_ = opened.used_interim_index;
         iter->resource_pins_ = std::move(opened.resource_pins);
         for (int64_t q = 0; q < nq; ++q) {
@@ -667,6 +681,10 @@ class GroupBySegmentIterator {
             }
         }
         iter->RecordOpenStorageCost(open_ctx);
+        iter->open_scanned_remote_bytes_ +=
+            iter->iter_op_ctx_->storage_usage.scanned_cold_bytes.exchange(0);
+        iter->open_scanned_total_bytes_ +=
+            iter->iter_op_ctx_->storage_usage.scanned_total_bytes.exchange(0);
         return iter;
     }
 
@@ -694,10 +712,21 @@ class GroupBySegmentIterator {
         // Acquire SegmentReadLease strictly for this pull so long idle pauses
         // never block sealed segment publication.
         auto read_lease = segment_->AcquireReadLease(cancel_token);
+        folly::CancellationCallback next_cancel_cb(cancel_token, [&]() {
+            iter_cancel_source_.requestCancellation();
+        });
+        if (iter_op_ctx_ != nullptr) {
+            iter_op_ctx_->trace_span = span;
+        }
+        milvus::Defer clear_next_span([&]() {
+            if (iter_op_ctx_ != nullptr) {
+                iter_op_ctx_->trace_span = nullptr;
+            }
+        });
         OpContext pull_ctx(cancel_token);
         pull_ctx.runtime_load_priority =
             milvus::proto::common::LoadPriority::HIGH;
-        pull_ctx.trace_span = std::move(span);
+        pull_ctx.trace_span = span;
 
         // Construct MultiFieldDataGetter per pull so SealedDataGetter's
         // OpContext pointer stays valid and chunk pins are released between
@@ -788,11 +817,22 @@ class GroupBySegmentIterator {
         chunk->pulled_count = pulled_count;
         chunk->phase1_truncated = phase1_truncated_;
 
+        const int64_t iter_remote_bytes =
+            iter_op_ctx_ != nullptr
+                ? iter_op_ctx_->storage_usage.scanned_cold_bytes.exchange(0)
+                : 0;
+        const int64_t iter_total_bytes =
+            iter_op_ctx_ != nullptr
+                ? iter_op_ctx_->storage_usage.scanned_total_bytes.exchange(0)
+                : 0;
+
         if (emit_q < 0 || accepted.empty()) {
             const auto remote_bytes =
-                pull_ctx.storage_usage.scanned_cold_bytes.load();
+                pull_ctx.storage_usage.scanned_cold_bytes.load() +
+                iter_remote_bytes;
             const auto total_bytes =
-                pull_ctx.storage_usage.scanned_total_bytes.load();
+                pull_ctx.storage_usage.scanned_total_bytes.load() +
+                iter_total_bytes;
             if (!emitted_any_chunk_) {
                 FillEmptyMetadataChunk(chunk.get());
                 chunk->scanned_remote_bytes += remote_bytes;
@@ -890,10 +930,10 @@ class GroupBySegmentIterator {
         }
         chunk->scanned_remote_bytes +=
             pull_ctx.storage_usage.scanned_cold_bytes.load() +
-            fill_remote_bytes;
+            iter_remote_bytes + fill_remote_bytes;
         chunk->scanned_total_bytes +=
             pull_ctx.storage_usage.scanned_total_bytes.load() +
-            fill_total_bytes;
+            iter_total_bytes + fill_total_bytes;
 
         SerializeSearchResultData(result_data, &chunk->proto);
         return chunk;
@@ -1057,6 +1097,8 @@ class GroupBySegmentIterator {
     ColumnVectorPtr filter_col_owner_;
     BitsetView filter_bitset_;
     std::unique_ptr<query::Plan> output_plan_;
+    folly::CancellationSource iter_cancel_source_;
+    std::unique_ptr<OpContext> iter_op_ctx_;
 
     int64_t total_data_cnt_{0};
     int64_t open_scanned_remote_bytes_{0};
