@@ -92,6 +92,11 @@ func (w *LocalWorker) SearchSegmentsStream(ctx context.Context, req *querypb.Sea
 	if req.GetReq() == nil || len(req.GetDmlChannels()) != 1 || chunkBytes <= 0 || req.GetReq().GetIsAdvanced() || req.GetFilterOnly() {
 		return nil, merr.WrapErrServiceInternalMsg("invalid SearchStream request")
 	}
+	if stream, used, err := w.node.openGroupBySearchSegmentsStream(ctx, req, chunkBytes); err != nil {
+		return nil, err
+	} else if used {
+		return stream, nil
+	}
 	resp, err := w.SearchSegments(ctx, req)
 	if err := merr.CheckRPCCall(resp, err); err != nil {
 		return nil, err
