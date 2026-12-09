@@ -150,6 +150,17 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 		return true, nil
 	}
 	result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes)))
+	if pullCredits || t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 {
+		mlog.Debug(ctx, "proxy search stream finished",
+			mlog.Int64("collectionID", t.GetCollectionID()),
+			mlog.Int64("topK", t.GetTopk()),
+			mlog.Int64("groupSize", t.GetGroupSize()),
+			mlog.Bool("pullCredits", pullCredits),
+			mlog.Int("shards", len(streams)),
+			mlog.Int64("remoteChunksConsumed", countConsumedRemoteChunks(streams)),
+			mlog.Err(err),
+		)
+	}
 	if err == nil && t.resultBuf != nil {
 		// The pipeline receives the bounded candidates in merge order. For
 		// grouped Search it applies the group offset, output order and aggregation.
@@ -298,6 +309,7 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		pullCredits:     pullCredits,
 		phase1Supported: phase1Supported,
 	}
+	stream.chunksReceived.Store(1)
 	if rpc != nil && first.GetIsAdvanced() && first.GetCostAggregation() == nil {
 		// A streaming Hybrid leader sends per-sub-search Chunks before all
 		// sub-searches finish; its combined cost arrives in the trailing summary.
@@ -317,7 +329,18 @@ type grpcSearchStream struct {
 	pullCredits     bool
 	phase1Supported bool
 	phase1Truncated atomic.Bool
+	chunksReceived  atomic.Int64
 	reportCost      func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
+}
+
+func countConsumedRemoteChunks(streams []searchreducestream.ReduceStream) int64 {
+	var total int64
+	for _, s := range streams {
+		if gs, ok := s.(*grpcSearchStream); ok {
+			total += gs.chunksReceived.Load()
+		}
+	}
+	return total
 }
 
 func (s *grpcSearchStream) StrictGroupPhase1Supported() bool {
@@ -351,6 +374,9 @@ func (s *grpcSearchStream) Recv() (*internalpb.SearchResults, error) {
 		_ = s.rpc.Send(&querypb.SearchStreamRequest{})
 	}
 	chunk, err := s.rpc.Recv()
+	if err == nil {
+		s.chunksReceived.Add(1)
+	}
 	if errors.Is(err, io.EOF) && searchreducestream.HasStrictGroupPhase1TruncatedTrailer(s.rpc.Trailer()) {
 		s.phase1Truncated.Store(true)
 	}

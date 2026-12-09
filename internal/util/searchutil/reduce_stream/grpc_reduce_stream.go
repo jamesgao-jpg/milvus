@@ -72,6 +72,7 @@ func PullCreditsEnabled(ctx context.Context) bool {
 type PullGate struct {
 	recv    func() (*querypb.SearchStreamRequest, error)
 	credits int64
+	stopped atomic.Bool
 }
 
 // NewPullGate inspects the incoming gRPC metadata on stream.Context(). It
@@ -109,7 +110,15 @@ func (g *PullGate) Wait() error {
 		return nil
 	}
 	_, err := g.recv()
+	if errors.Is(err, io.EOF) {
+		g.stopped.Store(true)
+	}
 	return err
+}
+
+// Stopped reports whether the peer ended the pull-credit send side with EOF.
+func (g *PullGate) Stopped() bool {
+	return g != nil && g.stopped.Load()
 }
 
 // WithPullGate attaches gate to ctx so downstream stream loops (e.g.
@@ -184,13 +193,15 @@ func OpenWorkerSearchStream(ctx context.Context, client querypb.QueryNodeClient,
 			phase1Supported = HasStrictGroupPhase1SupportedHeader(hdr)
 		}
 	}
-	return &grpcReduceStream{
+	s := &grpcReduceStream{
 		rpc:             rpc,
 		first:           first,
 		cancel:          cancel,
 		pullCredits:     pullCredits,
 		phase1Supported: phase1Supported,
-	}, nil
+	}
+	s.chunksReceived.Store(1)
+	return s, nil
 }
 
 type grpcReduceStream struct {
@@ -200,6 +211,11 @@ type grpcReduceStream struct {
 	pullCredits     bool
 	phase1Supported bool
 	phase1Truncated atomic.Bool
+	chunksReceived  atomic.Int64
+}
+
+func (s *grpcReduceStream) ReceivedChunks() int64 {
+	return s.chunksReceived.Load()
 }
 
 func (s *grpcReduceStream) StrictGroupPhase1Supported() bool {
@@ -234,6 +250,9 @@ func (s *grpcReduceStream) Recv() (*internalpb.SearchResults, error) {
 		_ = s.rpc.Send(&querypb.SearchStreamRequest{})
 	}
 	chunk, err := s.rpc.Recv()
+	if err == nil {
+		s.chunksReceived.Add(1)
+	}
 	if errors.Is(err, io.EOF) && HasStrictGroupPhase1TruncatedTrailer(s.rpc.Trailer()) {
 		s.phase1Truncated.Store(true)
 	}
