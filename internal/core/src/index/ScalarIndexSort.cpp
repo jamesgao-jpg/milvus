@@ -379,7 +379,9 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
         milvus::fastmem::FastMemcpy(&loaded_is_nested_index,
                                     is_nested_index->data.get(),
                                     (size_t)is_nested_index->size);
-        is_nested_index_ = is_nested_index_ || loaded_is_nested_index;
+        is_nested_index_ = loaded_is_nested_index;
+    } else {
+        is_nested_index_ = false;
     }
 
     is_mmap_ = GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
@@ -649,6 +651,18 @@ ScalarIndexSort<T>::Reverse_Lookup(size_t idx) const {
 
 template <typename T>
 bool
+ScalarIndexSort<T>::Reverse_Lookup(size_t idx, T& output) const {
+    AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");
+    AssertInfo(is_built_, "index has not been built");
+    if (!valid_bitset_[idx]) {
+        return false;
+    }
+    output = operator[](idx_to_offsets_ptr_[idx]).a_;
+    return true;
+}
+
+template <typename T>
+bool
 ScalarIndexSort<T>::ShouldSkip(const T lower_value,
                                const T upper_value,
                                const milvus::OpType op) {
@@ -716,7 +730,7 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
                                 const Config& config) {
     size_t index_size = reader.GetMeta<size_t>("index_length");
     total_num_rows_ = reader.GetMeta<size_t>("num_rows");
-    is_nested_index_ = is_nested_index_ || reader.GetMeta<bool>("is_nested");
+    is_nested_index_ = reader.GetMeta<bool>("is_nested", false);
 
     is_mmap_ = GetValueFromConfig<bool>(config, ENABLE_MMAP).value_or(true);
 

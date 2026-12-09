@@ -310,7 +310,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     int64_t
     get_deleted_count() const override {
-        return deleted_record_.size();
+        return deleted_record_.deleted_row_count();
     }
 
     int64_t
@@ -859,6 +859,21 @@ class SegmentGrowingImpl : public SegmentGrowing {
     std::unique_ptr<index::TextMatchIndex>
     BuildTextIndexForMeta(const FieldMeta& field_meta);
 
+    struct ArrayTextProgress {
+        AckResponder ready_rows;
+        int64_t next_row = 0;
+        int64_t next_document = 0;
+    };
+    std::mutex array_text_mutex_;
+    std::unordered_map<FieldId, ArrayTextProgress> array_text_progress_;
+
+    void
+    AppendArrayTextRows(index::TextMatchIndex& index,
+                        const FieldMeta& field,
+                        int64_t begin,
+                        int64_t count,
+                        bool rebuilding = false);
+
     /**
      * @brief Initialize TEXT LOB spillover files for each TEXT field
      *
@@ -910,7 +925,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     std::unordered_map<FieldId, std::vector<FieldDataPtr>>
     LoadColumnGroup(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
-        const std::shared_ptr<milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         int64_t index,
         int64_t row_limit);
 

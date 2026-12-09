@@ -30,8 +30,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1736,7 +1739,10 @@ func getQueryNode() *mocks.MockQueryNode {
 
 func getQueryNodeClient() *mocks.MockQueryNodeClient {
 	qn := &mocks.MockQueryNodeClient{}
-
+	// Legacy unary-mock tests expect Search/Query directly; report Unimplemented
+	// on stream RPCs so ReduceStream exercises its transparent unary fallback.
+	qn.EXPECT().SearchStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
+	qn.EXPECT().QueryReduceStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
 	return qn
 }
 
@@ -4922,6 +4928,48 @@ func (s *MaterializedViewTestSuite) TestHybridSearchPartitionKeyIsolationWithout
 	}
 }
 
+func (s *MaterializedViewTestSuite) TestHybridSearchPartitionScope() {
+	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
+	s.collectionInfo.Schema = mustNewSchemaInfo(schema)
+	s.collectionInfo.PartitionKeyIsolation = false
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitionsIndex, []string{"partition_1", "partition_2"}, nil))
+	s.mockCache(mockTest(s.T(), (*metacache.MetaCache).GetPartitions, map[string]int64{"partition_1": 1, "partition_2": 2}, nil))
+
+	for _, tc := range []struct {
+		name string
+		dsls []string
+		all  bool
+	}{
+		{"restricted", []string{testVarCharField + ` == "a"`, testVarCharField + ` == "b"`}, false},
+		{"unrestricted last", []string{testVarCharField + ` == "a"`, ""}, true},
+		{"unrestricted first", []string{"", testVarCharField + ` == "a"`}, true},
+		{"all unrestricted", []string{"", ""}, true},
+		{"other field filter", []string{testVarCharField + ` == "a"`, testInt64Field + " > 0"}, true},
+	} {
+		s.Run(tc.name, func() {
+			task := s.getHybridSearchTask("")
+			for i, dsl := range tc.dsls {
+				task.request.SubReqs[i].Dsl = dsl
+			}
+			s.Require().NoError(task.PreExecute(s.ctx))
+			var union []int64
+			for i, sub := range task.SubReqs {
+				if tc.dsls[i] == "" || tc.dsls[i] == testInt64Field+" > 0" {
+					s.Empty(sub.PartitionIDs)
+				} else {
+					s.NotEmpty(sub.PartitionIDs)
+					union = append(union, sub.PartitionIDs...)
+				}
+			}
+			if tc.all {
+				s.Empty(task.PartitionIDs, "an unrestricted sub-search must pin all partitions")
+			} else {
+				s.ElementsMatch(lo.Uniq(union), task.PartitionIDs)
+			}
+		})
+	}
+}
+
 func (s *MaterializedViewTestSuite) TestMvEnabledPartitionKeyOnVarCharWithIsolationInvalidOr() {
 	schema := ConstructCollectionSchemaWithPartitionKey(s.colName, s.fieldName2Types, testInt64Field, testVarCharField, false)
 	schemaInfo := mustNewSchemaInfo(schema)
@@ -5888,6 +5936,19 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 
 	placeholderBytes, err := proto.Marshal(placeholder)
 	require.NoError(t, err)
+
+	t.Run("ignore dormant analyzer selector for scalar highlighting", func(t *testing.T) {
+		scalar := proto.Clone(schema).(*schemapb.CollectionSchema)
+		scalar.Functions = nil
+		scalar.Fields[0].TypeParams = []*commonpb.KeyValuePair{
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: "multi_analyzer_params", Value: "{}"},
+		}
+		id, err := mustNewSchemaInfo(scalar).GetMultiAnalyzerNameFieldID(100)
+		require.NoError(t, err)
+		require.Zero(t, id)
+	})
 
 	t.Run("lexical highlight success", func(t *testing.T) {
 		task := &SearchTask{

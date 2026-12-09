@@ -119,7 +119,7 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
     result.string_data_start = ptr;
 
     // Calculate total string section size
-    auto total_string_size = 0;
+    size_t total_string_size = 0;
     const uint8_t* last_str_ptr =
         result.string_data_start +
         result.string_offsets[result.unique_count - 1];
@@ -397,13 +397,15 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
         }
     }
 
-    // Deserialize is_nested_index (optional for backward compatibility)
+    // Deserialize is_nested_index (missing on legacy artifacts -> row domain)
     auto is_nested_data = binary_set.GetByName("is_nested_index");
     if (is_nested_data != nullptr) {
         bool loaded_is_nested_index = false;
         milvus::fastmem::FastMemcpy(
             &loaded_is_nested_index, is_nested_data->data.get(), sizeof(bool));
-        is_nested_index_ = is_nested_index_ || loaded_is_nested_index;
+        is_nested_index_ = loaded_is_nested_index;
+    } else {
+        is_nested_index_ = false;
     }
 
     auto version_data = binary_set.GetByName("version");
@@ -531,6 +533,17 @@ StringIndexSort::Reverse_Lookup(size_t offset) const {
                                  idx_to_offsets_size_);
 }
 
+bool
+StringIndexSort::Reverse_Lookup(size_t offset, std::string& output) const {
+    assert(impl_ != nullptr);
+    return impl_->Reverse_Lookup(offset,
+                                 total_num_rows_,
+                                 valid_bitset_,
+                                 idx_to_offsets_ptr_,
+                                 idx_to_offsets_size_,
+                                 output);
+}
+
 int64_t
 StringIndexSort::Size() {
     return total_size_;
@@ -621,7 +634,7 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
                               SERIALIZATION_VERSION));
     }
     total_num_rows_ = reader.GetMeta<size_t>("num_rows");
-    is_nested_index_ = is_nested_index_ || reader.GetMeta<bool>("is_nested");
+    is_nested_index_ = reader.GetMeta<bool>("is_nested", false);
 
     const auto expected_valid_bitset_size = (total_num_rows_ + 7) / 8;
     AssertInfo(
@@ -1334,6 +1347,26 @@ StringIndexSortMemoryImpl::Reverse_Lookup(size_t offset,
     return std::nullopt;
 }
 
+bool
+StringIndexSortMemoryImpl::Reverse_Lookup(size_t offset,
+                                          size_t total_num_rows,
+                                          const TargetBitmap& valid_bitset,
+                                          const int32_t* idx_to_offsets_ptr,
+                                          size_t idx_to_offsets_size,
+                                          std::string& output) const {
+    if (offset >= total_num_rows || !valid_bitset[offset]) {
+        return false;
+    }
+    if (offset < idx_to_offsets_size) {
+        size_t unique_idx = idx_to_offsets_ptr[offset];
+        if (unique_idx < unique_values_.size()) {
+            output = unique_values_[unique_idx];
+            return true;
+        }
+    }
+    return false;
+}
+
 int64_t
 StringIndexSortMemoryImpl::Size() {
     size_t size = 0;
@@ -1840,6 +1873,29 @@ StringIndexSortMmapImpl::Reverse_Lookup(size_t offset,
     }
 
     return std::nullopt;
+}
+
+bool
+StringIndexSortMmapImpl::Reverse_Lookup(size_t offset,
+                                        size_t total_num_rows,
+                                        const TargetBitmap& valid_bitset,
+                                        const int32_t* idx_to_offsets_ptr,
+                                        size_t idx_to_offsets_size,
+                                        std::string& output) const {
+    if (offset >= total_num_rows || !valid_bitset[offset]) {
+        return false;
+    }
+    if (offset < idx_to_offsets_size) {
+        int32_t unique_idx = idx_to_offsets_ptr[offset];
+        if (unique_idx >= 0 &&
+            static_cast<size_t>(unique_idx) < unique_count_) {
+            auto entry = GetEntry(unique_idx);
+            auto value = entry.get_string_view();
+            output.assign(value.data(), value.size());
+            return true;
+        }
+    }
+    return false;
 }
 
 int64_t

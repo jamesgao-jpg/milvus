@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -617,6 +618,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
 	t.hybridElementLevel = false
 	queryFieldIDs := []int64{}
+	searchAllPartitions := false
 	for index, subReq := range t.request.GetSubReqs() {
 		l2Chains, querynodeFunctionChains, err := splitFunctionChainsByStage(subReq.GetFunctionChains())
 		if err != nil {
@@ -747,6 +749,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			if len(partitionIDs) > 0 {
 				internalSubReq.PartitionIDs = partitionIDs
 				t.partitionIDsSet.Upsert(partitionIDs...)
+			} else {
+				// An unrestricted sub-search makes the union unrestricted too.
+				searchAllPartitions = true
 			}
 		} else {
 			internalSubReq.PartitionIDs = t.GetPartitionIDs()
@@ -821,6 +826,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 
 	if t.partitionKeyMode {
 		t.PartitionIDs = t.partitionIDsSet.Collect()
+		if searchAllPartitions {
+			t.PartitionIDs = nil
+		}
 	}
 
 	logSearchPlaceholders(ctx, log, t.request, t.queryInfos)
@@ -1375,7 +1383,6 @@ func (t *SearchTask) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int6
 func (t *SearchTask) Execute(ctx context.Context) error {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-Execute")
 	defer sp.End()
-	log := mlog.WithLazy(mlog.Int64("nq", t.GetNq()))
 
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute search %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
@@ -1391,7 +1398,19 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		CollectionName: t.collectionName,
 		Nq:             t.Nq,
 		Exec:           t.searchShard,
+		StatsClass:     "search/" + t.ConsistencyLevel.String(),
 	}
+	cfg := &paramtable.Get().ProxyCfg
+	if cfg.EnableReduceStream.GetAsBool() && t.supportsStreamingReduce() {
+		return t.executeSearchStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
+	}
+	// Only the unary callback publishes through shardclient.CommitAttempt.
+	workload.Hedgeable = true
+	return t.executeSearch(ctx, workload)
+}
+
+func (t *SearchTask) executeSearch(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
+	log := mlog.WithLazy(mlog.Int64("nq", t.GetNq()))
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
 		if err != nil {
@@ -1646,13 +1665,7 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 
 func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
 	ctx = retry.WithMaxAttemptsContext(ctx, 1)
-	searchReq := shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID)
-	req := &querypb.SearchRequest{
-		Req:             searchReq,
-		DmlChannels:     []string{channel},
-		Scope:           querypb.DataScope_All,
-		TotalChannelNum: int32(1),
-	}
+	req := t.shardSearchRequest(nodeID, channel)
 
 	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
 		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
@@ -1665,7 +1678,9 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	result, err = qn.Search(ctx, req)
 	if err != nil {
 		log.Warn(ctx, "QueryNode search return error", mlog.Err(err))
-		t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		if !errors.Is(ctx.Err(), context.Canceled) && !grpcclient.IsRequestNotDispatched(err) {
+			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
 		return err
 	}
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
@@ -1682,6 +1697,9 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 		}
 		return errors.Wrapf(statusErr, "fail to search on QueryNode %d", nodeID)
 	}
+	if !shardclient.CommitAttempt(ctx) {
+		return shardclient.ErrAttemptSuperseded
+	}
 	if t.resultBuf != nil {
 		t.resultBuf.Insert(result)
 	}
@@ -1691,6 +1709,15 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	t.lb.UpdateCostMetrics(nodeID, result.CostAggregation)
 
 	return nil
+}
+
+func (t *SearchTask) shardSearchRequest(nodeID int64, channel string) *querypb.SearchRequest {
+	return &querypb.SearchRequest{
+		Req:             shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID),
+		DmlChannels:     []string{channel},
+		Scope:           querypb.DataScope_All,
+		TotalChannelNum: 1,
+	}
 }
 
 func (t *SearchTask) estimateResultSize(nq int64, topK int64) (int64, error) {

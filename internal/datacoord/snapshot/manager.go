@@ -48,9 +48,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -836,7 +839,6 @@ func (sm *Manager) RestoreExternalSnapshot(
 		resolved.ForeignCM,
 		snapshotS3Location,
 		true,
-		resolved.ForeignStorageConfig,
 	)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to read external snapshot data")
@@ -905,7 +907,8 @@ func (sm *Manager) finishRestoreSnapshot(
 			return 0, merr.Wrap(err, "failed to fingerprint external snapshot")
 		}
 	}
-	collectionID, err := sm.RestoreCollection(ctx, snapshotData, targetCollectionName, targetDbName)
+	createCtx := contextutil.WithLocalSnapshotRestore(ctx, !external)
+	collectionID, err := sm.RestoreCollection(createCtx, snapshotData, targetCollectionName, targetDbName)
 	if err != nil {
 		return 0, merr.Wrap(err, "failed to restore collection")
 	}
@@ -1113,8 +1116,12 @@ func (sm *Manager) RestoreCollection(
 		Value: strconv.FormatBool(true),
 	})
 
-	// Build CreateCollectionRequest
+	// Distinguish this stored schema from a client create that also preserves field IDs.
 	req := &milvuspb.CreateCollectionRequest{
+		Base: commonpbutil.NewMsgBase(
+			commonpbutil.WithMsgType(commonpb.MsgType_RestoreSnapshot),
+			commonpbutil.WithSourceID(paramtable.GetNodeID()),
+		),
 		DbName:           targetDbName,
 		CollectionName:   targetCollectionName,
 		Schema:           schemaInBytes,
@@ -1333,7 +1340,6 @@ func (sm *Manager) restoreData(
 			resolved.ForeignCM,
 			snapshotS3Location,
 			true,
-			resolved.ForeignStorageConfig,
 		)
 	} else {
 		snapshotData, err = sm.ReadSnapshotData(ctx, sourceCollectionID, snapshotName)
