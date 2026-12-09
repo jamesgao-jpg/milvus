@@ -629,6 +629,88 @@ func TestSplitSearchResultSmallBlobSkipsDecodeAndEarlyMsgPinsRelease(t *testing.
 	})
 }
 
+func TestStrictGroupPhase1ReduceStreamStopsAtTopKGroups(t *testing.T) {
+	makeGroupedChunk := func(pks []int64, scores []float32, groups []int64, topK int64) *internalpb.SearchResults {
+		data := newSearchData(1, topK)
+		data.Topks[0] = int64(len(pks))
+		for i, pk := range pks {
+			typeutil.AppendPKs(data.Ids, pk)
+			data.Scores = append(data.Scores, scores[i])
+		}
+		gb, err := typeutil.NewFieldDataBuilder(schemapb.DataType_Int64, true, len(groups))
+		require.NoError(t, err)
+		for _, g := range groups {
+			gb.Add(g)
+		}
+		field := gb.Build()
+		field.FieldId = 101
+		field.FieldName = "grp"
+		data.GroupByFieldValues = []*schemapb.FieldData{field}
+		return &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1, TopK: topK, MetricType: "IP", ResultData: data}
+	}
+
+	t.Run("stops_immediately_at_topK_groups", func(t *testing.T) {
+		pulls := 0
+		child := &sliceSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk([]int64{1, 2}, []float32{0.9, 0.8}, []int64{10, 20}, 2),
+				makeGroupedChunk([]int64{3, 4}, []float32{0.7, 0.6}, []int64{10, 20}, 2),
+			},
+			onRecv: func() { pulls++ },
+		}
+		req := &internalpb.SearchRequest{Nq: 1, Topk: 2, GroupByFieldId: 101, GroupSize: 3}
+		rs := NewStrictGroupPhase1ReduceStream(req, []ReduceStream{child}, schemapb.DataType_Int64, 1<<20, 1<<20)
+		defer rs.Close()
+
+		chunk, err := rs.Recv()
+		require.NoError(t, err)
+		require.True(t, rs.WindowFull(chunk.GetResultData().GetTopks()[0]))
+		require.True(t, rs.ReachedGroupLimit())
+		require.Equal(t, []int64{1, 2}, chunk.GetResultData().GetIds().GetIntId().GetData())
+		require.Equal(t, 1, pulls, "must not pull chunk 2 once topK distinct groups are locked")
+	})
+
+	t.Run("drains_to_eof_when_fewer_than_topK_groups", func(t *testing.T) {
+		child := &sliceSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk([]int64{1, 2}, []float32{0.9, 0.8}, []int64{10, 10}, 3),
+			},
+		}
+		req := &internalpb.SearchRequest{Nq: 1, Topk: 3, GroupByFieldId: 101, GroupSize: 3}
+		rs := NewStrictGroupPhase1ReduceStream(req, []ReduceStream{child}, schemapb.DataType_Int64, 1<<20, 1<<20)
+		defer rs.Close()
+
+		chunk, err := rs.Recv()
+		require.NoError(t, err)
+		require.False(t, rs.WindowFull(chunk.GetResultData().GetTopks()[0]))
+		require.False(t, rs.ReachedGroupLimit())
+		_, err = rs.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.False(t, rs.ReachedGroupLimit())
+	})
+}
+
+type sliceSearchStream struct {
+	chunks []*internalpb.SearchResults
+	onRecv func()
+}
+
+func (s *sliceSearchStream) Recv() (*internalpb.SearchResults, error) {
+	if len(s.chunks) == 0 {
+		return nil, io.EOF
+	}
+	if s.onRecv != nil {
+		s.onRecv()
+	}
+	next := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return next, nil
+}
+func (s *sliceSearchStream) Close() error { return nil }
+func (s *sliceSearchStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
 func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
 	for _, tc := range []struct {
 		name          string

@@ -36,6 +36,7 @@
 #include "query/Plan.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowing.h"
+#include "segcore/search_result_export_c.h"
 #include "segcore/search_segment_iterator_c.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/c_api_test_utils.h"
@@ -106,6 +107,7 @@ BuildIndexedGroupBySegment(int64_t n,
                 for (int64_t i = 0; i < n; ++i) {
                     if (i % 7 == 0) {
                         valid->Add(false);
+                        data->add_data(0);
                     } else {
                         valid->Add(true);
                         data->add_data(i % 20);
@@ -127,6 +129,7 @@ BuildIndexedGroupBySegment(int64_t n,
                 for (int64_t i = 0; i < n; ++i) {
                     if (i % 9 == 0) {
                         valid->Add(false);
+                        data->add_data("");
                     } else {
                         valid->Add(true);
                         data->add_data("g_" + std::to_string(i % 15));
@@ -218,11 +221,13 @@ DrainIterator(CSearchSegmentIterator iter,
               int64_t nq,
               int64_t* out_chunks = nullptr,
               int64_t* out_pulled = nullptr,
-              int64_t min_query_index = 0) {
+              int64_t min_query_index = 0,
+              bool* out_phase1_truncated = nullptr) {
     std::vector<std::vector<CollectedHit>> per_q(static_cast<size_t>(nq));
     CTraceContext trace{nullptr, nullptr, 0};
     int64_t chunks = 0;
     int64_t pulled = 0;
+    bool truncated = false;
     while (true) {
         void* raw_chunk = nullptr;
         auto status = AwaitFuture(
@@ -233,6 +238,9 @@ DrainIterator(CSearchSegmentIterator iter,
         auto* chunk = static_cast<CSearchSegmentIteratorChunk*>(raw_chunk);
         EXPECT_NE(chunk, nullptr);
         pulled += chunk->pulled_count;
+        if (chunk->phase1_truncated) {
+            truncated = true;
+        }
         if (chunk->eof) {
             DeleteSearchSegmentIteratorChunk(chunk);
             break;
@@ -284,6 +292,9 @@ DrainIterator(CSearchSegmentIterator iter,
     }
     if (out_pulled != nullptr) {
         *out_pulled = pulled;
+    }
+    if (out_phase1_truncated != nullptr) {
+        *out_phase1_truncated = truncated;
     }
     return per_q;
 }
@@ -687,6 +698,291 @@ TEST(GroupBySegmentIteratorTest, RejectsIneligibleShapesWithUnsupported) {
         EXPECT_EQ(status.error_code, Unsupported);
         EXPECT_EQ(raw_iter, nullptr);
     }
+}
+
+TEST(GroupBySegmentIteratorTest, StrictPhase1OnlyAndCandidateBudgetTruncation) {
+    constexpr int64_t N = 200;
+    constexpr int DIM = 16;
+    auto fx = BuildIndexedGroupBySegment(N, DIM);
+    auto phg_raw = CreatePlaceholderGroup(1, DIM, 91);
+    CTraceContext trace{nullptr, nullptr, 0};
+
+    // Without truncation: strict_group_phase1_only stops at topK distinct
+    // groups (does not run Phase 2 per-group fill) and matches Batch phase1.
+    {
+        constexpr int64_t TOPK = 6;
+        constexpr int64_t GROUP_SIZE = 4;
+        auto plan = BuildGroupByPlan(
+            fx.schema,
+            "",
+            TOPK,
+            knowhere::metric::L2,
+            "{\"ef\": 64, \"strict_group_strategy\": \"per_group\", "
+            "\"strict_group_phase1_only\": true}",
+            {fx.grp_int_fid},
+            GROUP_SIZE,
+            /*strict_group_size=*/true);
+        auto phg =
+            ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+
+        auto batch = fx.segment->Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+        fx.segment->FillPrimaryKeys(plan.get(), *batch);
+        EXPECT_FALSE(GetSearchResultStrictGroupPhase1Truncated(batch.get()));
+
+        void* raw_iter = nullptr;
+        auto open_status =
+            AwaitFuture(AsyncOpenGroupBySegmentIterator(trace,
+                                                        fx.segment.get(),
+                                                        plan.get(),
+                                                        phg.get(),
+                                                        MAX_TIMESTAMP,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        false,
+                                                        TOPK,
+                                                        /*batch_size=*/3),
+                        &raw_iter);
+        ASSERT_EQ(open_status.error_code, Success)
+            << (open_status.error_msg ? open_status.error_msg : "");
+        auto iter = static_cast<CSearchSegmentIterator>(raw_iter);
+
+        bool truncated = false;
+        auto per_q = DrainIterator(iter, 1, nullptr, nullptr, 0, &truncated);
+        DeleteSearchSegmentIterator(iter);
+        EXPECT_FALSE(truncated);
+
+        std::set<int64_t> batch_pks;
+        for (const auto& pk : batch->primary_keys_) {
+            batch_pks.insert(std::get<int64_t>(pk));
+        }
+        std::set<int64_t> iter_pks;
+        for (const auto& h : per_q[0]) {
+            iter_pks.insert(h.pk);
+        }
+        EXPECT_EQ(iter_pks, batch_pks);
+    }
+
+    // With candidate budget exhaustion: segment has 20 distinct groups,
+    // request topK=25, group_size=2, weight=1 -> budget = 50 < N.
+    // Both Batch and GroupBySegmentIterator must report phase1_truncated.
+    {
+        constexpr int64_t TOPK = 25;
+        constexpr int64_t GROUP_SIZE = 2;
+        auto plan = BuildGroupByPlan(
+            fx.schema,
+            "",
+            TOPK,
+            knowhere::metric::L2,
+            "{\"ef\": 128, \"strict_group_strategy\": \"per_group\", "
+            "\"strict_group_phase1_only\": true, "
+            "\"strict_group_phase1_candidate_weight\": 1}",
+            {fx.grp_int_fid},
+            GROUP_SIZE,
+            /*strict_group_size=*/true);
+        auto phg =
+            ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+
+        auto batch = fx.segment->Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+        EXPECT_TRUE(GetSearchResultStrictGroupPhase1Truncated(batch.get()));
+
+        void* raw_iter = nullptr;
+        auto open_status =
+            AwaitFuture(AsyncOpenGroupBySegmentIterator(trace,
+                                                        fx.segment.get(),
+                                                        plan.get(),
+                                                        phg.get(),
+                                                        MAX_TIMESTAMP,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        false,
+                                                        TOPK,
+                                                        /*batch_size=*/4),
+                        &raw_iter);
+        ASSERT_EQ(open_status.error_code, Success);
+        auto iter = static_cast<CSearchSegmentIterator>(raw_iter);
+
+        int64_t pulled = 0;
+        bool truncated = false;
+        auto per_q = DrainIterator(iter, 1, nullptr, &pulled, 0, &truncated);
+        DeleteSearchSegmentIterator(iter);
+        EXPECT_TRUE(truncated);
+        EXPECT_EQ(pulled, 50);
+        EXPECT_FALSE(per_q[0].empty());
+    }
+}
+
+TEST(GroupBySegmentIteratorTest,
+     StrictGroupBackfillSealedIndexedUnindexedAndNullable) {
+    constexpr int64_t N = 200;
+    constexpr int DIM = 16;
+    auto phg_raw = CreatePlaceholderGroup(1, DIM, 123);
+
+    // 1. Sealed indexed segment: backfill 3 target int64 groups + 1 absent key
+    //    (9999 -> available==0 skip), with pre-filter payload >= 5020.
+    {
+        auto fx = BuildIndexedGroupBySegment(N, DIM, /*load_index=*/true);
+        auto plan = BuildGroupByPlan(
+            fx.schema,
+            "payload >= 5020",
+            /*topk=*/4,
+            knowhere::metric::L2,
+            "{\"ef\": 64, \"strict_group_strategy\": \"per_group\", "
+            "\"strict_group_backfill\": {\"per_group_topk\": 3, "
+            "\"keys\": [1, 5, 9, 9999]}}",
+            {fx.grp_int_fid},
+            /*group_size=*/3,
+            /*strict_group_size=*/true);
+        auto phg =
+            ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+        auto res = fx.segment->Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+        fx.segment->FillPrimaryKeys(plan.get(), *res);
+
+        ASSERT_TRUE(res->composite_group_by_values_.has_value());
+        ASSERT_EQ(res->group_size_.value_or(0), 3);
+        ASSERT_EQ(res->topk_per_nq_prefix_sum_.size(), 2u);
+        EXPECT_EQ(res->topk_per_nq_prefix_sum_[1], res->seg_offsets_.size());
+
+        std::map<int64_t, int> counts;
+        for (size_t i = 0; i < res->seg_offsets_.size(); ++i) {
+            const auto pk = std::get<int64_t>(res->primary_keys_[i]);
+            const auto row = pk - 1000;
+            EXPECT_GE(row, 20);  // respects pre-filter payload >= 5020
+            const auto& gkey = res->composite_group_by_values_.value()[i][0];
+            ASSERT_TRUE(gkey.has_value());
+            const auto gval = std::get<int64_t>(gkey.value());
+            EXPECT_EQ(gval, row % 20);
+            counts[gval]++;
+        }
+        EXPECT_EQ(counts.size(), 3u);
+        EXPECT_EQ(counts[1], 3);
+        EXPECT_EQ(counts[5], 3);
+        EXPECT_EQ(counts[9], 3);
+        EXPECT_EQ(counts.count(9999), 0u);
+    }
+
+    // 2. Sealed unindexed segment + nullable VARCHAR including JSON null key.
+    {
+        auto fx = BuildIndexedGroupBySegment(
+            N, DIM, /*load_index=*/false, /*nullable_group=*/true);
+        auto plan = BuildGroupByPlan(
+            fx.schema,
+            "",
+            /*topk=*/3,
+            knowhere::metric::L2,
+            "{\"strict_group_strategy\": \"per_group\", "
+            "\"strict_group_backfill\": {\"per_group_topk\": 2, "
+            "\"keys\": [null, \"g_1\", \"missing_key\"]}}",
+            {fx.grp_str_fid},
+            /*group_size=*/2,
+            /*strict_group_size=*/true);
+        auto phg =
+            ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+        auto res = fx.segment->Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+        fx.segment->FillPrimaryKeys(plan.get(), *res);
+
+        ASSERT_TRUE(res->composite_group_by_values_.has_value());
+        int null_cnt = 0;
+        int g1_cnt = 0;
+        for (size_t i = 0; i < res->seg_offsets_.size(); ++i) {
+            const auto& gkey = res->composite_group_by_values_.value()[i][0];
+            if (!gkey.has_value() ||
+                std::holds_alternative<std::monostate>(gkey.value())) {
+                null_cnt++;
+            } else {
+                EXPECT_EQ(std::get<std::string>(gkey.value()), "g_1");
+                g1_cnt++;
+            }
+        }
+        EXPECT_EQ(null_cnt, 2);
+        EXPECT_EQ(g1_cnt, 2);
+    }
+
+    // 3. Empty pre-filter (view.all() == true) returns 0 hits cleanly.
+    {
+        auto fx = BuildIndexedGroupBySegment(N, DIM, /*load_index=*/true);
+        auto plan = BuildGroupByPlan(
+            fx.schema,
+            "payload < 0",
+            /*topk=*/2,
+            knowhere::metric::L2,
+            "{\"ef\": 64, \"strict_group_strategy\": \"per_group\", "
+            "\"strict_group_backfill\": {\"per_group_topk\": 3, "
+            "\"keys\": [1, 2]}}",
+            {fx.grp_int_fid},
+            /*group_size=*/3,
+            /*strict_group_size=*/true);
+        auto phg =
+            ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+        auto res = fx.segment->Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+        ASSERT_TRUE(res->composite_group_by_values_.has_value());
+        EXPECT_TRUE(res->seg_offsets_.empty());
+        EXPECT_EQ(res->group_size_.value_or(0), 3);
+    }
+}
+
+TEST(GroupBySegmentIteratorTest, StrictGroupBackfillGrowingSegment) {
+    constexpr int64_t N = 120;
+    constexpr int DIM = 16;
+    auto schema = std::make_shared<Schema>();
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    auto grp_fid = schema->AddDebugField("grp_int", DataType::INT64);
+    auto vec_fid = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, DIM, knowhere::metric::L2);
+    schema->set_primary_field_id(pk_fid);
+
+    auto raw = DataGen(schema, N, 55);
+    for (auto& fd : *raw.raw_->mutable_fields_data()) {
+        if (fd.field_id() == pk_fid.get()) {
+            auto* data = fd.mutable_scalars()->mutable_long_data();
+            for (int64_t i = 0; i < N; ++i) {
+                data->set_data(static_cast<int>(i), 2000 + i);
+            }
+        } else if (fd.field_id() == grp_fid.get()) {
+            auto* data = fd.mutable_scalars()->mutable_long_data();
+            for (int64_t i = 0; i < N; ++i) {
+                data->set_data(static_cast<int>(i), i % 10);
+            }
+        }
+    }
+
+    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+    growing->PreInsert(N);
+    growing->Insert(
+        0, N, raw.row_ids_.data(), raw.timestamps_.data(), raw.raw_);
+
+    auto phg_raw = CreatePlaceholderGroup(1, DIM, 77);
+    auto plan =
+        BuildGroupByPlan(schema,
+                         "",
+                         /*topk=*/3,
+                         knowhere::metric::L2,
+                         "{\"strict_group_strategy\": \"per_group\", "
+                         "\"strict_group_backfill\": {\"per_group_topk\": 3, "
+                         "\"keys\": [2, 7, 99]}}",
+                         {grp_fid},
+                         /*group_size=*/3,
+                         /*strict_group_size=*/true);
+    auto phg = ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+    auto res = growing->Search(plan.get(), phg.get(), MAX_TIMESTAMP);
+    growing->FillPrimaryKeys(plan.get(), *res);
+
+    ASSERT_TRUE(res->composite_group_by_values_.has_value());
+    std::map<int64_t, int> counts;
+    for (size_t i = 0; i < res->seg_offsets_.size(); ++i) {
+        const auto pk = std::get<int64_t>(res->primary_keys_[i]);
+        const auto row = pk - 2000;
+        const auto& gkey = res->composite_group_by_values_.value()[i][0];
+        ASSERT_TRUE(gkey.has_value());
+        const auto gval = std::get<int64_t>(gkey.value());
+        EXPECT_EQ(gval, row % 10);
+        counts[gval]++;
+    }
+    EXPECT_EQ(counts.size(), 2u);
+    EXPECT_EQ(counts[2], 3);
+    EXPECT_EQ(counts[7], 3);
+    EXPECT_EQ(counts.count(99), 0u);
 }
 
 }  // namespace

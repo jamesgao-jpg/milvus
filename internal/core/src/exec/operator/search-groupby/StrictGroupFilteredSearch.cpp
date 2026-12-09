@@ -48,7 +48,7 @@ struct GroupByMap {
                bool strict_group_size = false)
         : group_capacity_(group_capacity),
           group_size_(group_size),
-          strict_group_size_(strict_group_size){};
+          strict_group_size_(strict_group_size) {};
     bool
     IsGroupResEnough() const {
         if (strict_group_size_) {
@@ -479,6 +479,19 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
         }
         diagnostic("phase1_budget_checked");
     }
+    if (context->search_info->strict_group_phase1_only_) {
+        if (!phase1_truncated && !group_map.IsGroupCapacityReached()) {
+            stats.phase1_candidates += ConsumeGroupByIteratorUntil(
+                iterator, data_getter, group_map, collector, [&] {
+                    return group_map.IsGroupCapacityReached();
+                });
+        }
+        if (context->search_result != nullptr && phase1_truncated) {
+            context->search_result->strict_group_phase1_truncated_ = true;
+        }
+        diagnostic("phase1_only_done");
+        return true;
+    }
     if (!context->eligible || context->search_result == nullptr) {
         return false;
     }
@@ -748,7 +761,8 @@ TryStrictGroupFilteredSearch(
         }
     });
     if (!query::CanUseStrictGroupControls(info, iterators.size()) ||
-        (info.strict_group_strategy_ == StrictGroupStrategy::Original &&
+        (!info.strict_group_phase1_only_ &&
+         info.strict_group_strategy_ == StrictGroupStrategy::Original &&
          info.strict_group_phase1_candidate_weight_ == 0)) {
         return false;
     }
@@ -832,6 +846,263 @@ TryStrictGroupFilteredSearch(
                                                           snapshot);
         default:
             return false;
+    }
+}
+
+namespace {
+
+template <typename T>
+std::vector<std::optional<T>>
+ParseBackfillGroups(const knowhere::Json& keys_json) {
+    std::vector<std::optional<T>> groups;
+    groups.reserve(keys_json.size());
+    std::unordered_set<std::optional<T>> seen;
+    seen.reserve(keys_json.size());
+    for (const auto& elem : keys_json) {
+        std::optional<T> key;
+        if (elem.is_null()) {
+            key = std::nullopt;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            if (!elem.is_boolean()) {
+                ThrowInfo(InvalidParameter,
+                          "strict group backfill bool key expected");
+            }
+            key = elem.get<bool>();
+        } else if constexpr (std::is_same_v<T, std::string>) {
+            if (!elem.is_string()) {
+                ThrowInfo(InvalidParameter,
+                          "strict group backfill string key expected");
+            }
+            key = elem.get<std::string>();
+        } else {
+            if (!elem.is_number_integer()) {
+                ThrowInfo(InvalidParameter,
+                          "strict group backfill integer key expected");
+            }
+            int64_t val = 0;
+            if (elem.is_number_unsigned()) {
+                const auto uval = elem.get<uint64_t>();
+                if (uval >
+                    static_cast<uint64_t>(std::numeric_limits<T>::max())) {
+                    ThrowInfo(InvalidParameter,
+                              "strict group backfill key out of range");
+                }
+                val = static_cast<int64_t>(uval);
+            } else {
+                val = elem.get<int64_t>();
+                if (val < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+                    val > static_cast<int64_t>(std::numeric_limits<T>::max())) {
+                    ThrowInfo(InvalidParameter,
+                              "strict group backfill key out of range");
+                }
+            }
+            key = static_cast<T>(val);
+        }
+        if (!seen.insert(key).second) {
+            ThrowInfo(InvalidParameter,
+                      "strict group backfill contains duplicate key");
+        }
+        groups.emplace_back(std::move(key));
+    }
+    return groups;
+}
+
+template <typename T>
+void
+ExecuteSingleFieldStrictGroupBackfill(
+    milvus::OpContext* op_ctx,
+    const SearchInfo& info,
+    const segcore::SegmentInternalInterface& segment,
+    SearchResult* result,
+    std::vector<CompositeGroupKey>& out_groups,
+    std::vector<int64_t>& out_offsets,
+    std::vector<float>& out_distances,
+    std::vector<size_t>& prefix,
+    const segcore::SegmentReadSnapshot* snapshot) {
+    const auto field_id = info.group_by_field_ids_.front();
+    const auto per_group_topk = info.strict_group_backfill_->per_group_topk_;
+    auto groups = ParseBackfillGroups<T>(info.strict_group_backfill_->keys_);
+    auto group_offsets =
+        BuildGroupOffsets<T>(op_ctx,
+                             segment,
+                             field_id,
+                             result->total_data_cnt_,
+                             groups,
+                             result->GetVectorSearchBaseFilter(),
+                             snapshot);
+    if (!group_offsets) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "strict group backfill membership unavailable for segment {}",
+                  segment.get_segment_id());
+    }
+
+    auto filter =
+        std::make_shared<TargetBitmap>(result->total_data_cnt_, false);
+    // Flip only logical rows: Knowhere counts every bit in the last byte,
+    // so padding bits must stay zero even for an all-invalid filter.
+    filter->flip();
+
+    GroupByResultCollector<T> collector;
+    collector.EnableOffsetDeduplication();
+
+    for (size_t i = 0; i < groups.size(); ++i) {
+        segcore::CheckCancellation(op_ctx,
+                                   segment.get_segment_id(),
+                                   field_id.get(),
+                                   "strict group backfill");
+        size_t available = 0;
+        for (auto offset : (*group_offsets)[i]) {
+            if (!collector.IsAcceptedOffset(offset)) {
+                (*filter)[offset] = false;
+                ++available;
+            }
+        }
+        if (available == 0) {
+            continue;
+        }
+        const auto req_k =
+            std::min<int64_t>(static_cast<int64_t>(available), per_group_topk);
+        auto batch = result->SearchFilteredVectors(filter, req_k);
+        if (!batch) {
+            ThrowInfo(ErrorCode::Unsupported,
+                      "strict group backfill filtered search unavailable for "
+                      "segment {}",
+                      segment.get_segment_id());
+        }
+        auto& sub_res = **batch;
+        AssertInfo(
+            sub_res.seg_offsets_.size() == sub_res.distances_.size() &&
+                sub_res.seg_offsets_.size() <= static_cast<size_t>(req_k),
+            "invalid strict group backfill Search result shape");
+        for (size_t j = 0; j < sub_res.seg_offsets_.size(); ++j) {
+            const auto offset = sub_res.seg_offsets_[j];
+            if (offset == INVALID_SEG_OFFSET) {
+                continue;
+            }
+            AssertInfo(
+                offset >= 0 && offset < filter->size() && !(*filter)[offset],
+                "strict group backfill returned an excluded row");
+            if (!collector.IsAcceptedOffset(offset)) {
+                collector.Add(offset, sub_res.distances_[j], groups[i]);
+            }
+        }
+        result->search_storage_cost_.scanned_remote_bytes +=
+            sub_res.search_storage_cost_.scanned_remote_bytes;
+        result->search_storage_cost_.scanned_total_bytes +=
+            sub_res.search_storage_cost_.scanned_total_bytes;
+        batch.reset();
+        for (auto offset : (*group_offsets)[i]) {
+            (*filter)[offset] = true;
+        }
+    }
+
+    prefix.push_back(0);
+    std::vector<GroupByValueType> single_groups;
+    collector.SortAndAppend(
+        info.metric_type_, single_groups, out_offsets, out_distances);
+    out_groups.reserve(out_groups.size() + single_groups.size());
+    for (auto& key : single_groups) {
+        CompositeGroupKey composite;
+        composite.Add(std::move(key));
+        out_groups.emplace_back(std::move(composite));
+    }
+    prefix.push_back(out_offsets.size());
+}
+
+}  // namespace
+
+void
+ExecuteStrictGroupBackfill(milvus::OpContext* op_ctx,
+                           const SearchInfo& info,
+                           const segcore::SegmentInternalInterface& segment,
+                           SearchResult* result,
+                           std::vector<CompositeGroupKey>& groups,
+                           std::vector<int64_t>& offsets,
+                           std::vector<float>& distances,
+                           std::vector<size_t>& prefix,
+                           const segcore::SegmentReadSnapshot* snapshot) {
+    Defer clear_search_provider([&] {
+        if (result != nullptr) {
+            result->ClearVectorSearchProvider();
+        }
+    });
+    if (result == nullptr ||
+        !query::CanUseStrictGroupBackfill(info, result->total_nq_) ||
+        !result->CanSearchFilteredVectors() || result->total_data_cnt_ < 0) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "strict group backfill is not supported for this segment");
+    }
+    switch (segment.GetFieldDataType(info.group_by_field_ids_.front())) {
+        case DataType::BOOL:
+            ExecuteSingleFieldStrictGroupBackfill<bool>(op_ctx,
+                                                        info,
+                                                        segment,
+                                                        result,
+                                                        groups,
+                                                        offsets,
+                                                        distances,
+                                                        prefix,
+                                                        snapshot);
+            return;
+        case DataType::INT8:
+            ExecuteSingleFieldStrictGroupBackfill<int8_t>(op_ctx,
+                                                          info,
+                                                          segment,
+                                                          result,
+                                                          groups,
+                                                          offsets,
+                                                          distances,
+                                                          prefix,
+                                                          snapshot);
+            return;
+        case DataType::INT16:
+            ExecuteSingleFieldStrictGroupBackfill<int16_t>(op_ctx,
+                                                           info,
+                                                           segment,
+                                                           result,
+                                                           groups,
+                                                           offsets,
+                                                           distances,
+                                                           prefix,
+                                                           snapshot);
+            return;
+        case DataType::INT32:
+            ExecuteSingleFieldStrictGroupBackfill<int32_t>(op_ctx,
+                                                           info,
+                                                           segment,
+                                                           result,
+                                                           groups,
+                                                           offsets,
+                                                           distances,
+                                                           prefix,
+                                                           snapshot);
+            return;
+        case DataType::INT64:
+        case DataType::TIMESTAMPTZ:
+            ExecuteSingleFieldStrictGroupBackfill<int64_t>(op_ctx,
+                                                           info,
+                                                           segment,
+                                                           result,
+                                                           groups,
+                                                           offsets,
+                                                           distances,
+                                                           prefix,
+                                                           snapshot);
+            return;
+        case DataType::VARCHAR:
+            ExecuteSingleFieldStrictGroupBackfill<std::string>(op_ctx,
+                                                               info,
+                                                               segment,
+                                                               result,
+                                                               groups,
+                                                               offsets,
+                                                               distances,
+                                                               prefix,
+                                                               snapshot);
+            return;
+        default:
+            ThrowInfo(ErrorCode::Unsupported,
+                      "strict group backfill does not support field data type");
     }
 }
 }  // namespace milvus::exec

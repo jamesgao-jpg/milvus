@@ -54,6 +54,7 @@
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanImpl.h"
 #include "query/PlanProto.h"
+#include "query/Utils.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
@@ -444,7 +445,15 @@ class GroupBySegmentIterator {
             ThrowInfo(ErrorCode::Unsupported,
                       "group-by segment iterator requires group_by");
         }
-        if (search_info.strict_group_size_ ||
+        const bool strict_phase1_only =
+            search_info.strict_group_size_ &&
+            search_info.strict_group_phase1_only_ &&
+            !search_info.strict_group_backfill_.has_value() &&
+            search_info.strict_group_strategy_ ==
+                StrictGroupStrategy::PerGroup &&
+            query::CanUseStrictGroupControls(search_info, ph.num_of_queries_);
+        if ((search_info.strict_group_size_ && !strict_phase1_only) ||
+            search_info.strict_group_backfill_.has_value() ||
             search_info.iterative_filter_execution ||
             search_info.iterator_v2_info_.has_value() ||
             search_info.global_refine_enable_ ||
@@ -452,8 +461,8 @@ class GroupBySegmentIterator {
             search_info.refine_topk_ratio_ != 0.0f ||
             search_info.element_level() || search_info.topk_ <= 0) {
             ThrowInfo(ErrorCode::Unsupported,
-                      "group-by segment iterator supports non-strict group-by "
-                      "search only");
+                      "group-by segment iterator supports non-strict or "
+                      "phase1-only strict group-by search only");
         }
         if (index::GetValueFromConfig<float>(search_info.search_params_, RADIUS)
                 .has_value() ||
@@ -496,6 +505,12 @@ class GroupBySegmentIterator {
         group_by_columns.reserve(search_info.group_by_field_ids_.size());
         for (auto gb_fid : search_info.group_by_field_ids_) {
             const auto& gb_meta = plan->schema_->operator[](gb_fid);
+            if (strict_phase1_only &&
+                gb_meta.get_data_type() == DataType::JSON) {
+                ThrowInfo(ErrorCode::Unsupported,
+                          "group-by segment iterator strict phase1 only does "
+                          "not support JSON group_by field");
+            }
             auto resolved_type = ResolveGroupByColumnType(
                 gb_meta.get_data_type(), search_info.json_type_);
             group_by_columns.push_back(GroupByColumnMeta{
@@ -627,8 +642,13 @@ class GroupBySegmentIterator {
         SearchInfo open_search_info = search_info;
         open_search_info.topk_ = full_topk;
         open_search_info.group_size_ = group_size;
-        open_search_info.strict_group_size_ = false;
+        open_search_info.strict_group_size_ = strict_phase1_only;
+        open_search_info.strict_group_phase1_only_ = strict_phase1_only;
         open_search_info.trace_ctx_ = trace_ctx;
+        iter->phase1_candidate_limit_ =
+            strict_phase1_only
+                ? query::StrictGroupPhase1CandidateLimit(open_search_info)
+                : 0;
 
         auto opened =
             sealed->OpenGroupByVectorIterators(iter->read_snapshot_,
@@ -661,6 +681,7 @@ class GroupBySegmentIterator {
         AdvancePastSkippedQueries(min_query_index);
 
         if (cur_q_ >= nq_) {
+            chunk->phase1_truncated = phase1_truncated_;
             if (!emitted_any_chunk_) {
                 FillEmptyMetadataChunk(chunk.get());
                 emitted_any_chunk_ = true;
@@ -706,8 +727,13 @@ class GroupBySegmentIterator {
             }
 
             accepted.clear();
+            auto budget_exhausted = [&]() {
+                return phase1_candidate_limit_ > 0 &&
+                       qs.consumed_candidates >= phase1_candidate_limit_;
+            };
             while (static_cast<int64_t>(accepted.size()) < batch_size_ &&
-                   qs.iterator->HasNext() && !qs.group_map.IsGroupResEnough()) {
+                   qs.iterator->HasNext() && !qs.group_map.IsGroupResEnough() &&
+                   !budget_exhausted()) {
                 CheckCancellation(&pull_ctx,
                                   segment_->get_segment_id(),
                                   "GroupBySegmentIteratorNext");
@@ -716,6 +742,7 @@ class GroupBySegmentIterator {
                            "Wrong state! iterator cannot return valid result "
                            "whereas it still tells hasNext");
                 ++pulled_count;
+                ++qs.consumed_candidates;
 
                 const int64_t row_offset = offset_dis_pair.value().first;
                 if (row_offset < 0 || row_offset == INVALID_SEG_OFFSET) {
@@ -735,8 +762,13 @@ class GroupBySegmentIterator {
                 }
             }
 
-            const bool done_with_query =
-                qs.group_map.IsGroupResEnough() || !qs.iterator->HasNext();
+            const bool hit_budget =
+                budget_exhausted() && !qs.group_map.IsGroupResEnough();
+            if (hit_budget) {
+                phase1_truncated_ = true;
+            }
+            const bool done_with_query = qs.group_map.IsGroupResEnough() ||
+                                         !qs.iterator->HasNext() || hit_budget;
             if (done_with_query) {
                 ReleaseQueryState(qs);
             }
@@ -754,6 +786,7 @@ class GroupBySegmentIterator {
         }
 
         chunk->pulled_count = pulled_count;
+        chunk->phase1_truncated = phase1_truncated_;
 
         if (emit_q < 0 || accepted.empty()) {
             const auto remote_bytes =
@@ -903,6 +936,7 @@ class GroupBySegmentIterator {
 
         exec::CompositeGroupByMap group_map;
         std::shared_ptr<VectorIterator> iterator;
+        int64_t consumed_candidates{0};
         bool exhausted{false};
     };
 
@@ -1028,6 +1062,8 @@ class GroupBySegmentIterator {
     int64_t open_scanned_remote_bytes_{0};
     int64_t open_scanned_total_bytes_{0};
     int64_t cur_q_{0};
+    int64_t phase1_candidate_limit_{0};
+    bool phase1_truncated_{false};
     bool used_interim_index_{false};
     bool emitted_any_chunk_{false};
 

@@ -97,6 +97,40 @@ ParseStrictGroupSettings(SearchInfo& info) {
                                           : StrictGroupStrategy::Original;
         params.erase(it);
     }
+    if (auto it = params.find(kStrictGroupPhase1Only); it != params.end()) {
+        if (!it->is_boolean()) {
+            ThrowInfo(InvalidParameter,
+                      "strict group phase-one only must be boolean");
+        }
+        info.strict_group_phase1_only_ = it->get<bool>();
+        params.erase(it);
+    }
+    if (auto it = params.find(kStrictGroupBackfill); it != params.end()) {
+        if (!it->is_object()) {
+            ThrowInfo(InvalidParameter,
+                      "strict group backfill must be a JSON object");
+        }
+        auto topk_it = it->find("per_group_topk");
+        if (topk_it == it->end() || !topk_it->is_number_integer() ||
+            (topk_it->is_number_unsigned() &&
+             topk_it->get<uint64_t>() >
+                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) ||
+            topk_it->get<int64_t>() <= 0) {
+            ThrowInfo(InvalidParameter,
+                      "strict group backfill per_group_topk must be a positive "
+                      "int64");
+        }
+        auto keys_it = it->find("keys");
+        if (keys_it == it->end() || !keys_it->is_array() || keys_it->empty()) {
+            ThrowInfo(InvalidParameter,
+                      "strict group backfill keys must be a non-empty array");
+        }
+        StrictGroupBackfillInfo backfill;
+        backfill.per_group_topk_ = topk_it->get<int64_t>();
+        backfill.keys_ = std::move(*keys_it);
+        info.strict_group_backfill_ = std::move(backfill);
+        params.erase(it);
+    }
 }
 }  // namespace
 

@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -57,14 +58,25 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 		return err
 	}
 	pullCredits := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.GetAsBool() && !t.GetIsAdvanced()
+	twoRoundStrictGroup := t.canUseTwoRoundStrictGroup()
 	invalidate := func() {
 		if t.shardClientMgr != nil {
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
 	}
-	return runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
+	err = runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
+		if twoRoundStrictGroup {
+			return t.executeTwoRoundStrictGroupAttempt(ctx, workload, pk.GetDataType(), chunkBytes, pullCredits)
+		}
 		return t.executeSearchStreamAttempt(ctx, workload, pk.GetDataType(), chunkBytes, pullCredits)
 	})
+	if twoRoundStrictGroup && errors.Is(err, errFallbackTwoRoundStrictGroup) {
+		// A segment could not serve Round 2 backfill (e.g., missing raw scalar
+		// column for BuildGroupOffsets). Fall back cleanly to standard Batch.
+		workload.Hedgeable = true
+		return t.executeSearch(ctx, workload)
+	}
+	return err
 }
 
 func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, pkType schemapb.DataType, chunkBytes int64, pullCredits bool) (bool, error) {
@@ -218,10 +230,17 @@ func consumeSearchResultStream(ctx context.Context, reducer *searchreducestream.
 func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeClient, nodeID int64, channel string, chunkBytes int32) (*grpcSearchStream, error) {
 	req := t.shardSearchRequest(nodeID, channel)
 	pullCredits := searchreducestream.PullCreditsEnabled(ctx)
+	strictPhase1 := searchreducestream.StrictGroupPhase1OnlyEnabled(ctx)
+	if strictPhase1 {
+		req.EnableExprCache = true
+	}
 	ctx = retry.WithMaxAttemptsContext(ctx, 1)
 	rpcCtx, cancel := context.WithCancel(ctx)
 	if pullCredits {
 		rpcCtx = searchreducestream.WithPullCredits(rpcCtx)
+	}
+	if strictPhase1 {
+		rpcCtx = searchreducestream.WithStrictGroupPhase1Only(rpcCtx)
 	}
 	rpc, err := qn.SearchStream(rpcCtx)
 	if err == nil {
@@ -265,8 +284,20 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		}
 		return nil, err
 	}
+	phase1Supported := false
+	if rpc != nil && strictPhase1 {
+		if hdr, hdrErr := rpc.Header(); hdrErr == nil {
+			phase1Supported = searchreducestream.HasStrictGroupPhase1SupportedHeader(hdr)
+		}
+	}
 	t.queryChannelsNode.Insert(channel, nodeID)
-	stream := &grpcSearchStream{rpc: rpc, first: first, cancel: cancel, pullCredits: pullCredits}
+	stream := &grpcSearchStream{
+		rpc:             rpc,
+		first:           first,
+		cancel:          cancel,
+		pullCredits:     pullCredits,
+		phase1Supported: phase1Supported,
+	}
 	if rpc != nil && first.GetIsAdvanced() && first.GetCostAggregation() == nil {
 		// A streaming Hybrid leader sends per-sub-search Chunks before all
 		// sub-searches finish; its combined cost arrives in the trailing summary.
@@ -280,11 +311,21 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 // grpcSearchStream retains the first Chunk read inside the leader retry
 // callback. Once returned to the reducer, it never retries an individual RPC.
 type grpcSearchStream struct {
-	rpc         querypb.QueryNode_SearchStreamClient
-	first       *internalpb.SearchResults
-	cancel      context.CancelFunc
-	pullCredits bool
-	reportCost  func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
+	rpc             querypb.QueryNode_SearchStreamClient
+	first           *internalpb.SearchResults
+	cancel          context.CancelFunc
+	pullCredits     bool
+	phase1Supported bool
+	phase1Truncated atomic.Bool
+	reportCost      func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
+}
+
+func (s *grpcSearchStream) StrictGroupPhase1Supported() bool {
+	return s.phase1Supported
+}
+
+func (s *grpcSearchStream) StrictGroupPhase1Truncated() bool {
+	return s.phase1Truncated.Load()
 }
 
 func (s *grpcSearchStream) TryRecv() (*internalpb.SearchResults, bool, error) {
@@ -310,6 +351,9 @@ func (s *grpcSearchStream) Recv() (*internalpb.SearchResults, error) {
 		_ = s.rpc.Send(&querypb.SearchStreamRequest{})
 	}
 	chunk, err := s.rpc.Recv()
+	if errors.Is(err, io.EOF) && searchreducestream.HasStrictGroupPhase1TruncatedTrailer(s.rpc.Trailer()) {
+		s.phase1Truncated.Store(true)
+	}
 	if cost := chunk.GetCostAggregation(); err == nil && s.reportCost != nil && cost != nil {
 		s.reportCost(cost)
 		s.reportCost = nil

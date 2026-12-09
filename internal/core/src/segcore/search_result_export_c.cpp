@@ -1548,6 +1548,15 @@ GetSearchResultMetadata(CSearchResult c_search_result,
         search_result->search_storage_cost_.scanned_total_bytes;
 }
 
+bool
+GetSearchResultStrictGroupPhase1Truncated(CSearchResult c_search_result) {
+    if (c_search_result == nullptr) {
+        return false;
+    }
+    return static_cast<SearchResult*>(c_search_result)
+        ->strict_group_phase1_truncated_;
+}
+
 CStatus
 PrepareSearchResultsForExportImpl(
     CTraceContext c_trace,

@@ -18,6 +18,7 @@ package querynodev2
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,12 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -62,14 +65,24 @@ func (s *groupBySegmentIteratorStream) SkipToQuery(queryIndex int64) {
 }
 
 type managedGroupByReduceStream struct {
-	inner              *searchreducestream.OrderedReduceStream
-	tr                 *timerecord.TimeRecorder
-	channelsMvcc       map[string]uint64
-	isTopkReduce       bool
-	isRecallEvaluation bool
-	firstChunkSent     bool
-	releaseOnce        sync.Once
-	releaseFn          func()
+	inner                 *searchreducestream.OrderedReduceStream
+	tr                    *timerecord.TimeRecorder
+	channelsMvcc          map[string]uint64
+	isTopkReduce          bool
+	isRecallEvaluation    bool
+	firstChunkSent        bool
+	strictPhase1Supported bool
+	strictPhase1Truncated *atomic.Bool
+	releaseOnce           sync.Once
+	releaseFn             func()
+}
+
+func (s *managedGroupByReduceStream) StrictGroupPhase1Supported() bool {
+	return s.strictPhase1Supported
+}
+
+func (s *managedGroupByReduceStream) StrictGroupPhase1Truncated() bool {
+	return s.strictPhase1Truncated != nil && s.strictPhase1Truncated.Load()
 }
 
 func (s *managedGroupByReduceStream) Recv() (*internalpb.SearchResults, error) {
@@ -108,6 +121,154 @@ func (s *managedGroupByReduceStream) Interrupt() (*internalpb.SearchResults, err
 	return s.inner.Interrupt()
 }
 
+func isSupportedStrictGroupFieldType(dt schemapb.DataType) bool {
+	switch dt {
+	case schemapb.DataType_Bool,
+		schemapb.DataType_Int8,
+		schemapb.DataType_Int16,
+		schemapb.DataType_Int32,
+		schemapb.DataType_Int64,
+		schemapb.DataType_Timestamptz,
+		schemapb.DataType_VarChar:
+		return true
+	default:
+		return false
+	}
+}
+
+func singleGroupByFieldID(qi *planpb.QueryInfo) (int64, bool) {
+	if qi == nil {
+		return 0, false
+	}
+	ids := qi.GetGroupByFieldIds()
+	if len(ids) > 1 {
+		return 0, false
+	}
+	if len(ids) == 1 {
+		return ids[0], ids[0] > 0
+	}
+	if id := qi.GetGroupByFieldId(); id > 0 {
+		return id, true
+	}
+	return 0, false
+}
+
+// injectStrictGroupPhase1Only locally clones req and injects
+// "strict_group_phase1_only": true into QueryInfo.search_params when this
+// QueryNode is configured for per_group strict grouping and the request shape
+// is eligible for Phase 3 Round 1.
+func injectStrictGroupPhase1Only(req *querypb.SearchRequest, schema *schemapb.CollectionSchema) (*querypb.SearchRequest, bool, error) {
+	if paramtable.Get().QueryNodeCfg.StrictGroupStrategy.GetValue() != "per_group" {
+		return req, false, nil
+	}
+	if req == nil || req.GetFilterOnly() {
+		return req, false, nil
+	}
+	ireq := req.GetReq()
+	if ireq == nil || ireq.GetIsAdvanced() || len(ireq.GetSubReqs()) > 0 {
+		return req, false, nil
+	}
+	if ireq.GetNq() != 1 || ireq.GetTopk() <= 0 || ireq.GetIsIterator() || ireq.GetIsRecallEvaluation() {
+		return req, false, nil
+	}
+	if len(ireq.GetSerializedExprPlan()) == 0 {
+		return req, false, nil
+	}
+	var planNode planpb.PlanNode
+	if err := proto.Unmarshal(ireq.GetSerializedExprPlan(), &planNode); err != nil {
+		return req, false, nil
+	}
+	if len(planNode.GetScorers()) > 0 || len(planNode.GetQuerynodeFunctionChains()) > 0 {
+		return req, false, nil
+	}
+	vecAnns := planNode.GetVectorAnns()
+	if vecAnns == nil || vecAnns.GetQueryInfo() == nil {
+		return req, false, nil
+	}
+	qi := vecAnns.GetQueryInfo()
+	if !qi.GetStrictGroupSize() || qi.GetGroupSize() <= 1 || qi.GetTopk() <= 0 {
+		return req, false, nil
+	}
+	if qi.GetSearchTopkRatio() != 0 || qi.GetRefineTopkRatio() != 0 || qi.GetSearchIteratorV2Info() != nil {
+		return req, false, nil
+	}
+	gbFieldID, ok := singleGroupByFieldID(qi)
+	if !ok {
+		return req, false, nil
+	}
+	if schema != nil {
+		vecField := typeutil.GetField(schema, vecAnns.GetFieldId())
+		if vecField != nil && vecField.GetDataType() == schemapb.DataType_ArrayOfVector {
+			return req, false, nil
+		}
+		gbField := typeutil.GetField(schema, gbFieldID)
+		if gbField == nil || !isSupportedStrictGroupFieldType(gbField.GetDataType()) {
+			return req, false, nil
+		}
+	}
+
+	rawParams := qi.GetSearchParams()
+	if rawParams == "" {
+		rawParams = "{}"
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(rawParams), &params); err != nil {
+		return req, false, merr.WrapErrParameterInvalidMsg("invalid search params: %s", err)
+	}
+	if params == nil {
+		params = make(map[string]json.RawMessage)
+	}
+	if _, hasBackfill := params[common.StrictGroupBackfillKey]; hasBackfill {
+		return req, false, nil
+	}
+	params[common.StrictGroupPhase1OnlyKey] = json.RawMessage("true")
+	if _, hasStrategy := params[common.StrictGroupStrategyKey]; !hasStrategy {
+		params[common.StrictGroupStrategyKey] = json.RawMessage(`"per_group"`)
+	}
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return req, false, err
+	}
+	qi.SearchParams = string(encoded)
+	updatedPlan, err := proto.Marshal(&planNode)
+	if err != nil {
+		return req, false, err
+	}
+	clonedIReq := *ireq
+	clonedIReq.SerializedExprPlan = updatedPlan
+	clonedReq := *req
+	clonedReq.Req = &clonedIReq
+	return &clonedReq, true, nil
+}
+
+func queryInfoHasBoolParam(qi *planpb.QueryInfo, key string) bool {
+	if qi == nil || qi.GetSearchParams() == "" {
+		return false
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(qi.GetSearchParams()), &params); err != nil {
+		return false
+	}
+	raw, ok := params[key]
+	if !ok {
+		return false
+	}
+	var v bool
+	return json.Unmarshal(raw, &v) == nil && v
+}
+
+func queryInfoHasParam(qi *planpb.QueryInfo, key string) bool {
+	if qi == nil || qi.GetSearchParams() == "" {
+		return false
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(qi.GetSearchParams()), &params); err != nil {
+		return false
+	}
+	_, ok := params[key]
+	return ok
+}
+
 // isEligibleGroupBySegmentIteratorRequest checks whether a Worker QN
 // SearchSegmentsStream request can run through lazy per-segment
 // GroupBySegmentIterators merged by a worker-level OrderedReduceStream.
@@ -143,8 +304,22 @@ func isEligibleGroupBySegmentIteratorRequest(req *querypb.SearchRequest) bool {
 		return false
 	}
 	qi := vecAnns.GetQueryInfo()
-	if qi.GetTopk() <= 0 || qi.GetStrictGroupSize() {
+	if qi.GetTopk() <= 0 {
 		return false
+	}
+	if queryInfoHasParam(qi, common.StrictGroupBackfillKey) {
+		return false
+	}
+	if qi.GetStrictGroupSize() {
+		if !queryInfoHasBoolParam(qi, common.StrictGroupPhase1OnlyKey) {
+			return false
+		}
+		if ireq.GetNq() != 1 || qi.GetGroupSize() <= 1 {
+			return false
+		}
+		if _, ok := singleGroupByFieldID(qi); !ok {
+			return false
+		}
 	}
 	if qi.GetSearchTopkRatio() != 0 || qi.GetRefineTopkRatio() != 0 || qi.GetSearchIteratorV2Info() != nil {
 		return false
@@ -185,6 +360,19 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 	cfgBatchSize := paramtable.Get().QueryNodeCfg.GroupBySegmentIteratorBatchSize.GetAsInt64()
 	if cfgBatchSize <= 0 || chunkBytes <= 0 || node == nil || node.manager == nil || node.lifetime == nil {
 		return nil, false, nil
+	}
+	strictPhase1Requested := searchreducestream.StrictGroupPhase1OnlyEnabled(ctx)
+	strictPhase1Active := false
+	if strictPhase1Requested {
+		var collSchema *schemapb.CollectionSchema
+		if coll := node.manager.Collection.Get(req.GetReq().GetCollectionID()); coll != nil {
+			collSchema = coll.Schema()
+		}
+		var injErr error
+		req, strictPhase1Active, injErr = injectStrictGroupPhase1Only(req, collSchema)
+		if injErr != nil {
+			return nil, false, injErr
+		}
 	}
 	if !isEligibleGroupBySegmentIteratorRequest(req) {
 		return nil, false, nil
@@ -314,6 +502,7 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 	}
 
 	children := make([]searchreducestream.ReduceStream, len(pinned))
+	var anyPhase1Truncated atomic.Bool
 	reqID := ireq.GetBase().GetMsgID()
 	nq := ireq.GetNq()
 	serverID := node.GetNodeID()
@@ -329,6 +518,9 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 				ctx,
 				func(pullCtx context.Context) (*internalpb.SearchResults, error) {
 					chunk, nextErr := leaf.iter.Next(pullCtx, minQueryIdx.Load())
+					if leaf.iter.Phase1Truncated() {
+						anyPhase1Truncated.Store(true)
+					}
 					if nextErr != nil {
 						if errors.Is(nextErr, io.EOF) {
 							return nil, io.EOF
@@ -378,16 +570,21 @@ func (node *QueryNode) openGroupBySearchSegmentsStream(
 	}
 	maxOutput := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	reducer := searchreducestream.NewShardReduceStream(reduceReq, children, pkField.GetDataType(), maxOutput, int(chunkBytes))
+	if strictPhase1Active {
+		reducer.WithStopOnGroupCount()
+	}
 	channelsMvcc := make(map[string]uint64, len(req.GetDmlChannels()))
 	for _, ch := range req.GetDmlChannels() {
 		channelsMvcc[ch] = ireq.GetMvccTimestamp()
 	}
 	return &managedGroupByReduceStream{
-		inner:              reducer,
-		tr:                 tr,
-		channelsMvcc:       channelsMvcc,
-		isTopkReduce:       ireq.GetIsTopkReduce(),
-		isRecallEvaluation: ireq.GetIsRecallEvaluation(),
-		releaseFn:          cleanupScope,
+		inner:                 reducer,
+		tr:                    tr,
+		channelsMvcc:          channelsMvcc,
+		isTopkReduce:          ireq.GetIsTopkReduce(),
+		isRecallEvaluation:    ireq.GetIsRecallEvaluation(),
+		strictPhase1Supported: strictPhase1Active,
+		strictPhase1Truncated: &anyPhase1Truncated,
+		releaseFn:             cleanupScope,
 	}, true, nil
 }

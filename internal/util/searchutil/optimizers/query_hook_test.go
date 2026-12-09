@@ -769,3 +769,48 @@ func (suite *QueryHookSuite) TestStrictGroupPhase1AndRefineSettings() {
 		}
 	}
 }
+
+func (suite *QueryHookSuite) TestStrictGroupBackfillPreservedAcrossQueryHook() {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	cfg.Save(cfg.AutoIndexConfig.Enable.Key, "true")
+	defer cfg.Reset(cfg.AutoIndexConfig.Enable.Key)
+
+	var hookSawParams string
+	mockHook := mock_optimizers.NewMockQueryHook(suite.T())
+	mockHook.EXPECT().Run(mock.Anything).Run(func(params map[string]any) {
+		hookSawParams = params[common.SearchParamKey].(string)
+		params[common.TopKKey] = int64(2)
+		params[common.SearchParamKey] = `{"ef": 64}`
+	}).Return(nil).Once()
+
+	plan := &planpb.PlanNode{
+		Node: &planpb.PlanNode_VectorAnns{
+			VectorAnns: &planpb.VectorANNS{
+				QueryInfo: &planpb.QueryInfo{
+					Topk:            2,
+					GroupByFieldId:  101,
+					GroupSize:       3,
+					StrictGroupSize: true,
+					SearchParams:    `{"ef": 32, "strict_group_phase1_only": true, "strict_group_backfill": {"per_group_topk": 3, "keys": [10, 20]}}`,
+				},
+			},
+		},
+	}
+	bs, err := proto.Marshal(plan)
+	suite.Require().NoError(err)
+
+	outReq, err := OptimizeSearchParams(context.Background(), &querypb.SearchRequest{
+		Req: &internalpb.SearchRequest{SerializedExprPlan: bs},
+	}, mockHook, 2, false, func(int64) int64 { return 128 }, "")
+	suite.Require().NoError(err)
+	suite.NotContains(hookSawParams, common.StrictGroupBackfillKey, "queryHook must not see strict_group_backfill")
+
+	var outPlan planpb.PlanNode
+	suite.Require().NoError(proto.Unmarshal(outReq.GetReq().GetSerializedExprPlan(), &outPlan))
+	var outParams map[string]json.RawMessage
+	suite.Require().NoError(json.Unmarshal([]byte(outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams()), &outParams))
+	suite.NotContains(outParams, common.StrictGroupPhase1OnlyKey, "caller-provided strict_group_phase1_only must be stripped")
+	suite.Contains(outParams, common.StrictGroupBackfillKey, "strict_group_backfill must be preserved across queryHook")
+	suite.Equal("64", string(outParams["ef"]))
+}
