@@ -43,6 +43,7 @@ type orderedChildBuffer struct {
 	fields      *typeutil.FieldDataIdxComputer // Nullable field offsets for data.
 	query       int                            // Current query vector.
 	row         int64                          // Current row in data.
+	queryStart  int64                          // Inclusive start of the current query in data.
 	queryEnd    int64                          // Exclusive end of the current query in data.
 	first       bool                           // Whether the leader's metadata was received.
 	groupValues []func(int) any                // Group columns in request order for the current Chunk.
@@ -54,6 +55,7 @@ func (b *orderedChildBuffer) advanceQuery() {
 	for b.query < len(b.data.GetTopks()) && b.row == b.queryEnd {
 		b.query++
 		if b.query < len(b.data.GetTopks()) {
+			b.queryStart = b.queryEnd
 			b.queryEnd += b.data.Topks[b.query]
 		}
 	}
@@ -66,7 +68,7 @@ func (b *orderedChildBuffer) advanceQuery() {
 func (b *orderedChildBuffer) accept(data *schemapb.SearchResultData) {
 	b.data = data
 	b.fields = typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
-	b.query, b.row, b.queryEnd = 0, 0, 0
+	b.query, b.row, b.queryStart, b.queryEnd = 0, 0, 0, 0
 	if len(data.GetTopks()) > 0 {
 		b.queryEnd = data.Topks[0]
 	}
@@ -312,12 +314,17 @@ func SplitSearchResult(result *internalpb.SearchResults, nq, topK int64, chunkBy
 	return nil
 }
 
+type querySkipper interface {
+	SkipToQuery(queryIndex int64)
+}
+
 // OrderedReduceStream merges query-major Search results using 3.0's Batch
 // score/PK order. Each Recv resumes the merge and returns one output Chunk.
 type OrderedReduceStream struct {
 	recvMu                sync.Mutex                                      // Serializes Recv and Close cleanup.
 	childStreams          *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes children.
 	childBuffers          []orderedChildBuffer                            // One current Chunk per child.
+	querySkippers         []querySkipper                                  // Children notified when earlier queries finish.
 	nq                    int64                                           // Number of query vectors.
 	topK                  int64                                           // Candidate window per vector, in hits or distinct groups.
 	groupByFieldIDs       []int64                                         // For grouped Search, topK counts distinct keys instead of hits.
@@ -329,6 +336,8 @@ type OrderedReduceStream struct {
 	maxOutputBytes        int64                                           // Limit on cumulative output field bytes, independent of Chunk size.
 	dedupByPK             bool                                            // Vchannel merge only: deduplicate PKs or (PK, element index).
 	preserveCandidates    bool                                            // Grouped Hybrid at Proxy: forward vchannel candidates in Batch order until EOF.
+	stopOnGroupCount      bool                                            // Strict group Round 1: stop as soon as topK distinct groups are discovered.
+	reachedGroupLimit     bool                                            // Set when stopOnGroupCount reached groupCount >= topK before EOF.
 	chunkBytes            int                                             // Output Chunk payload threshold.
 	query                 int                                             // Vector currently being merged.
 	emitted               int64                                           // Selected hits for this vector, including offset.
@@ -374,9 +383,40 @@ func (s *OrderedReduceStream) groupForHit(b *orderedChildBuffer, values []any) (
 }
 
 // WindowFull includes the groups before the offset. Grouped Hybrid at Proxy
-// has no cross-vchannel hit limit before fusion.
+// has no cross-vchannel hit limit before fusion. When stopOnGroupCount is set
+// (Round 1 strict_group_size), the window fills as soon as topK distinct
+// groups are locked.
 func (s *OrderedReduceStream) WindowFull(hits int64) bool {
-	return !s.preserveCandidates && hits >= s.topK*s.groupSize
+	if s.preserveCandidates {
+		return false
+	}
+	if s.stopOnGroupCount {
+		return s.groupCount >= s.topK
+	}
+	return hits >= s.topK*s.groupSize
+}
+
+// WithStopOnGroupCount configures a grouped OrderedReduceStream to stop as
+// soon as topK distinct groups are discovered (Round 1 strict_group_size).
+func (s *OrderedReduceStream) WithStopOnGroupCount() *OrderedReduceStream {
+	if len(s.groupByFieldIDs) > 0 && !s.preserveCandidates {
+		s.stopOnGroupCount = true
+	}
+	return s
+}
+
+// ReachedGroupLimit reports whether a stopOnGroupCount stream stopped because
+// groupCount reached topK (as opposed to draining all child streams to EOF).
+func (s *OrderedReduceStream) ReachedGroupLimit() bool {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return s.reachedGroupLimit
+}
+
+// PreservesCandidates reports whether this stream forwards raw candidates
+// without global score ordering (grouped Hybrid Search before fusion).
+func (s *OrderedReduceStream) PreservesCandidates() bool {
+	return s.preserveCandidates
 }
 
 func NewReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
@@ -389,6 +429,11 @@ func NewReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, 
 		s.groupSize = max(1, request.GetGroupSize())
 		s.groups = make(map[uint64][]*searchGroup)
 	}
+	for _, stream := range streams {
+		if skipper, ok := stream.(querySkipper); ok {
+			s.querySkippers = append(s.querySkippers, skipper)
+		}
+	}
 	return s
 }
 
@@ -397,6 +442,10 @@ func NewShardReduceStream(request *internalpb.SearchRequest, streams []ReduceStr
 	s.dedupByPK = true
 	s.offset = 0
 	return s
+}
+
+func NewStrictGroupPhase1ReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
+	return NewReduceStream(request, streams, pkType, maxOutputBytes, chunkBytes).WithStopOnGroupCount()
 }
 
 func NewHybridGroupReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
@@ -471,6 +520,11 @@ func (s *OrderedReduceStream) recvLocked() (*internalpb.SearchResults, error) {
 					data.FieldsData = typeutil.PrepareResultFieldData(decoded.FieldsData, 0)
 				}
 			}
+		} else if !s.dedupByPK || decoded != nil {
+			// Subsequent Chunks from lazy SegmentIterators can carry incremental
+			// storage scan costs; split Chunks carry zero after the first Chunk.
+			out.ScannedRemoteBytes += chunk.GetScannedRemoteBytes()
+			out.ScannedTotalBytes += chunk.GetScannedTotalBytes()
 		}
 		b.accept(decoded)
 		if b.data != nil && len(s.groupByFieldIDs) > 0 {
@@ -498,11 +552,43 @@ merge:
 			}
 			return b.data != nil
 		}
+		var shouldPrefill func(int) bool
+		if len(s.groupByFieldIDs) > 0 && !s.preserveCandidates {
+			shouldPrefill = func(j int) bool {
+				b := &s.childBuffers[j]
+				if b.data == nil || b.query != q {
+					return false
+				}
+				queryLen := b.queryEnd - b.queryStart
+				if queryLen <= 0 {
+					return false
+				}
+				// Final-batch guard: do not trigger speculative prefill within
+				// one batch of WindowFull.
+				if s.groupSize == 1 || s.stopOnGroupCount {
+					if s.topK-s.groupCount <= queryLen {
+						return false
+					}
+				} else {
+					if s.topK*s.groupSize-s.emitted <= queryLen {
+						return false
+					}
+					// Clause 2: post-lock drain mode under non-strict g > 1.
+					if s.groupCount >= s.topK {
+						return true
+					}
+				}
+				// Clause 1: active-sibling <= 50% remaining watermark (with at
+				// least 1 hit already consumed so Pull #1 stays untouched).
+				remaining := b.queryEnd - b.row
+				return remaining < queryLen && remaining <= queryLen/2
+			}
+		}
 		// Skip surplus hits to reach the next vector. For the final vector,
 		// Proxy owns the stop decision; shard streams still bound their candidates.
 		finalVector := !s.dedupByPK && q == int(s.nq)-1
 		for !s.WindowFull(s.emitted) || (finalVector && s.groups == nil) {
-			if err := s.childStreams.ReceiveUntilReady(hasUnit, accept); err != nil {
+			if err := s.childStreams.ReceiveUntilReadyWithPrefill(hasUnit, accept, shouldPrefill); err != nil {
 				return nil, err
 			}
 			best := -1
@@ -556,6 +642,9 @@ merge:
 					if group.count == 0 {
 						s.groups[hash] = append(s.groups[hash], group)
 						s.groupCount++
+						if s.stopOnGroupCount && s.groupCount >= s.topK {
+							s.reachedGroupLimit = true
+						}
 					}
 					group.count++
 				}
@@ -595,13 +684,19 @@ merge:
 				(s.dedupByPK && s.numResults > 1)) {
 				return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", s.maxOutputBytes)
 			}
-			if chunkSize >= s.chunkBytes || (finalVector && !s.preserveCandidates && s.emitted == s.topK*s.groupSize) {
+			if chunkSize >= s.chunkBytes || (finalVector && s.WindowFull(s.emitted)) {
 				break merge
 			}
 		}
 		s.emitted, s.seen = 0, nil
 		clear(s.groups)
 		s.groupCount = 0
+		if q < int(s.nq)-1 {
+			nextQ := int64(q + 1)
+			for _, skipper := range s.querySkippers {
+				skipper.SkipToQuery(nextQ)
+			}
+		}
 	}
 	s.finished = s.query == int(s.nq)
 	if s.metadataSent && len(data.Scores) == 0 {

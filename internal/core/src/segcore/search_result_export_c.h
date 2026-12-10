@@ -128,6 +128,9 @@ GetSearchResultMetadata(CSearchResult c_search_result,
                         int64_t* scanned_remote_bytes,
                         int64_t* scanned_total_bytes);
 
+bool
+GetSearchResultStrictGroupPhase1Truncated(CSearchResult c_search_result);
+
 #ifdef __cplusplus
 }
 #endif

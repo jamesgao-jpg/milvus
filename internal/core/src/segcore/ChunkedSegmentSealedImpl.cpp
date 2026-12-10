@@ -4102,6 +4102,72 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
     }
 }
 
+ChunkedSegmentSealedImpl::OpenedVectorIterators
+ChunkedSegmentSealedImpl::OpenGroupByVectorIterators(
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    const SearchInfo& search_info,
+    const void* query_data,
+    int64_t num_queries,
+    const BitsetView& bitset,
+    milvus::OpContext* op_context) const {
+    auto snapshot = ToPublishedState(read_snapshot);
+    AssertInfo(snapshot != nullptr && snapshot->system_field_ready,
+               "System field is not ready");
+    auto runtime = snapshot->runtime;
+    auto field_id = search_info.field_id_;
+    const auto& field_meta = snapshot->schema->operator[](field_id);
+    AssertInfo(field_meta.is_vector(),
+               "The meta type of vector field is not vector type");
+
+    OpenedVectorIterators opened;
+    SearchInfo effective_search_info = search_info;
+    if (get_bit(snapshot->binlog_index_bitset, field_id)) {
+        auto config_it = runtime->vec_binlog_config.find(field_id);
+        AssertInfo(config_it != runtime->vec_binlog_config.end(),
+                   "The binlog params is not generate.");
+        effective_search_info = config_it->second->GetSearchConf(search_info);
+        opened.used_interim_index = true;
+    } else if (!get_bit(snapshot->index_ready_bitset, field_id)) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "segment {} field {} has no vector index for group-by "
+                  "segment iterator",
+                  id_,
+                  field_id.get());
+    }
+
+    auto vector_entry = GetVectorIndexing(runtime, field_id);
+    AssertInfo(vector_entry != nullptr,
+               "vector indexes isn't ready for field " +
+                   std::to_string(field_id.get()));
+
+    SearchResult out;
+    out.allow_filtered_vector_search_ = false;
+    query::SearchOnSealedIndex(*snapshot->schema,
+                               *vector_entry,
+                               effective_search_info,
+                               query_data,
+                               nullptr,
+                               num_queries,
+                               bitset,
+                               op_context,
+                               out);
+    if (!out.vector_iterators_.has_value()) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "segment {} field {} did not produce vector iterators for "
+                  "group-by segment iterator",
+                  id_,
+                  field_id.get());
+    }
+    AssertInfo(out.vector_iterators_->size() ==
+                   static_cast<size_t>(num_queries),
+               "group-by segment iterator expected {} iterators, got {}",
+               num_queries,
+               out.vector_iterators_->size());
+    opened.iterators = std::move(out.vector_iterators_.value());
+    opened.resource_pins = std::move(out.resource_pins_);
+    return opened;
+}
+
 ChunkedSegmentSealedImpl::ValidResult
 ChunkedSegmentSealedImpl::FilterVectorValidOffsetsFromIndex(
     milvus::OpContext* op_ctx,

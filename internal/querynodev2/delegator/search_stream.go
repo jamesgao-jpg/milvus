@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -45,12 +46,34 @@ func sendRemainingSearchResults(ctx context.Context, req *querypb.SearchRequest,
 	if err != nil || results == nil {
 		return err
 	}
+	if tracker := searchreducestream.StrictGroupPhase1TrackerFromContext(ctx); tracker != nil &&
+		paramtable.Get().QueryNodeCfg.StrictGroupStrategy.GetValue() == "per_group" {
+		tracker.SetSupported(true)
+	}
 	// An empty BM25 corpus can skip dispatch entirely. Preserve Batch's
 	// successful empty response rather than returning EOF without metadata.
 	info := reduce.NewReduceSearchResultInfo(req.GetReq().GetNq(), req.GetReq().GetTopk()).WithMetricType(req.GetReq().GetMetricType())
 	result, err := segments.ReduceSearchOnQueryNode(ctx, results, info)
 	if err != nil {
 		return err
+	}
+	if send != nil && searchreducestream.PullGateFromContext(ctx) != nil {
+		errPullStopped := errors.New("search stream pull stopped")
+		origSend := send
+		send = func(chunk *internalpb.SearchResults) error {
+			if waitErr := searchreducestream.WaitPullCredit(ctx); waitErr != nil {
+				if errors.Is(waitErr, io.EOF) {
+					return errPullStopped
+				}
+				return waitErr
+			}
+			return origSend(chunk)
+		}
+		if splitErr := searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(chunkBytes), send); errors.Is(splitErr, errPullStopped) {
+			return nil
+		} else {
+			return splitErr
+		}
 	}
 	return searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(chunkBytes), send)
 }
@@ -140,8 +163,44 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 	if send == nil {
 		chunkBytes = math.MaxInt
 	}
+	phase1Tracker := searchreducestream.StrictGroupPhase1TrackerFromContext(ctx)
+	stopOnGroupCount := false
+	if send != nil && phase1Tracker != nil &&
+		paramtable.Get().QueryNodeCfg.StrictGroupStrategy.GetValue() == "per_group" {
+		allSupported := true
+		for _, stream := range streams {
+			meta, ok := stream.(searchreducestream.StrictGroupPhase1Meta)
+			if !ok || !meta.StrictGroupPhase1Supported() {
+				allSupported = false
+				break
+			}
+		}
+		phase1Tracker.SetSupported(allSupported)
+		stopOnGroupCount = allSupported
+	}
 	reducer := searchreducestream.NewShardReduceStream(req.GetReq(), streams, pk.GetDataType(), paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(), chunkBytes)
+	if stopOnGroupCount {
+		reducer.WithStopOnGroupCount()
+	}
+	emittedChunks := 0
 	defer func() {
+		if send != nil && (searchreducestream.PullCreditsEnabled(ctx) || req.GetReq().GetGroupByFieldId() > 0 || len(req.GetReq().GetGroupByFieldIds()) > 0) {
+			var remoteChunks int64
+			for _, s := range streams {
+				if counter, ok := s.(interface{ ReceivedChunks() int64 }); ok {
+					remoteChunks += counter.ReceivedChunks()
+				}
+			}
+			mlog.Debug(ctx, "delegator search stream reduce finished",
+				mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
+				mlog.Int64("msgID", req.GetReq().GetBase().GetMsgID()),
+				mlog.Int("workers", len(streams)),
+				mlog.Bool("pullCredits", searchreducestream.PullCreditsEnabled(ctx)),
+				mlog.Bool("stopOnGroupCount", stopOnGroupCount),
+				mlog.Int64("remoteWorkerChunksConsumed", remoteChunks),
+				mlog.Int("emittedChunks", emittedChunks),
+			)
+		}
 		if closeErr := reducer.Close(); closeErr != nil {
 			if err == nil {
 				err = closeErr
@@ -151,8 +210,24 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 		}
 	}()
 	for {
+		if send != nil {
+			if waitErr := searchreducestream.WaitPullCredit(ctx); waitErr != nil {
+				if errors.Is(waitErr, io.EOF) {
+					return nil, nil
+				}
+				return nil, waitErr
+			}
+		}
 		chunk, err := reducer.Recv()
 		if err == io.EOF {
+			if phase1Tracker != nil {
+				for _, stream := range streams {
+					if meta, ok := stream.(searchreducestream.StrictGroupPhase1Meta); ok && meta.StrictGroupPhase1Truncated() {
+						phase1Tracker.MarkTruncated()
+						break
+					}
+				}
+			}
 			return nil, nil
 		}
 		if err != nil {
@@ -165,5 +240,6 @@ func (sd *shardDelegator) reduceSearchStreams(ctx context.Context, req *querypb.
 		if err := send(chunk); err != nil {
 			return nil, err
 		}
+		emittedChunks++
 	}
 }

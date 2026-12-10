@@ -155,6 +155,8 @@ StrictGroupSearchInfo(const SearchInfo& original, int64_t remaining_topk) {
     info.group_by_field_ids_.clear();
     info.group_size_ = 1;
     info.strict_group_size_ = false;
+    info.strict_group_phase1_only_ = false;
+    info.strict_group_backfill_.reset();
     info.iterative_filter_execution = false;
     info.iterator_v2_info_.reset();
     // Group-by consumes unrounded iterator distances; preserve that here.
@@ -167,7 +169,19 @@ inline bool
 CanUseStrictGroupSearch(const SearchInfo& search_info, int64_t num_queries) {
     return search_info.strict_group_strategy_ ==
                StrictGroupStrategy::PerGroup &&
+           !search_info.strict_group_phase1_only_ &&
+           !search_info.strict_group_backfill_.has_value() &&
            CanUseStrictGroupControls(search_info, num_queries);
+}
+
+inline bool
+CanUseStrictGroupBackfill(const SearchInfo& search_info, int64_t num_queries) {
+    return search_info.strict_group_backfill_.has_value() &&
+           search_info.strict_group_backfill_->per_group_topk_ > 0 &&
+           search_info.strict_group_backfill_->keys_.is_array() &&
+           !search_info.strict_group_backfill_->keys_.empty() &&
+           num_queries == 1 && search_info.struct_element_offsets_ == nullptr &&
+           search_info.group_by_field_ids_.size() == 1;
 }
 
 inline void

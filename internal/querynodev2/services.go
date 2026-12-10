@@ -19,6 +19,7 @@ package querynodev2
 import (
 	"context"
 	"fmt"
+	"io"
 	"strconv"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -917,6 +919,21 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 		node.manager.Collection.Unref(req.GetReq().GetCollectionID(), 1)
 	}()
 
+	if searchreducestream.StrictGroupPhase1OnlyEnabled(ctx) {
+		injectedReq, injected, injErr := injectStrictGroupPhase1Only(req, collection.Schema())
+		if injErr != nil {
+			log.Warn(ctx, "failed to prepare strict group phase1 request", mlog.Err(injErr))
+			resp.Status = merr.Status(injErr)
+			return resp, nil
+		}
+		if injected {
+			req = injectedReq
+			if tracker := searchreducestream.StrictGroupPhase1TrackerFromContext(ctx); tracker != nil {
+				tracker.SetSupported(true)
+			}
+		}
+	}
+
 	task := tasks.NewSearchTask(searchCtx, collection, node.manager, req, node.serverID)
 
 	if err := node.scheduler.Add(task); err != nil {
@@ -999,6 +1016,7 @@ func (node *QueryNode) searchRequest(ctx context.Context, req *querypb.SearchReq
 		SegmentIDs:      req.SegmentIDs,
 		Scope:           req.Scope,
 		TotalChannelNum: req.TotalChannelNum,
+		EnableExprCache: req.EnableExprCache,
 	}
 	if send != nil {
 		sendChunk := send
@@ -1045,20 +1063,117 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 	if req.GetReq() == nil || len(req.GetDmlChannels()) != 1 || request.GetChunkBytes() <= 0 || (worker && req.GetReq().GetIsAdvanced()) || req.GetFilterOnly() {
 		return stream.Send(&internalpb.SearchResults{Status: merr.Status(merr.WrapErrServiceInternalMsg("invalid SearchStream request"))})
 	}
+	var gate *searchreducestream.PullGate
+	var strictPhase1 bool
+	var phase1Tracker *searchreducestream.StrictGroupPhase1Tracker
+	if !req.GetReq().GetIsAdvanced() {
+		gate = searchreducestream.NewPullGate(stream)
+		strictPhase1 = searchreducestream.StrictGroupPhase1OnlyFromIncoming(stream.Context())
+	}
+	streamCtx := searchreducestream.WithPullGate(stream.Context(), gate)
+	if strictPhase1 {
+		phase1Tracker = searchreducestream.NewStrictGroupPhase1Tracker()
+		streamCtx = searchreducestream.WithStrictGroupPhase1Tracker(
+			searchreducestream.WithStrictGroupPhase1OnlyLocal(streamCtx),
+			phase1Tracker,
+		)
+	}
+	tr := timerecord.NewTimeRecorder("searchStream")
+	chunksSent := 0
+	defer func() {
+		if gate != nil || worker || req.GetReq().GetGroupByFieldId() > 0 || len(req.GetReq().GetGroupByFieldIds()) > 0 {
+			mlog.Debug(streamCtx, "search stream finished",
+				mlog.Bool("worker", worker),
+				mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
+				mlog.Int64("msgID", req.GetReq().GetBase().GetMsgID()),
+				mlog.Bool("pullCredits", gate != nil),
+				mlog.Bool("pullStopped", gate.Stopped()),
+				mlog.Bool("strictPhase1", strictPhase1),
+				mlog.Int("chunksSent", chunksSent),
+				mlog.Int64("elapsedMs", tr.ElapseSpan().Milliseconds()),
+			)
+		}
+	}()
+	sendChunk := func(chunk *internalpb.SearchResults) error {
+		chunksSent++
+		return stream.Send(chunk)
+	}
+	headerSent := false
+	sendWithHeader := func(supported func() bool, chunk *internalpb.SearchResults) error {
+		if !headerSent {
+			headerSent = true
+			if strictPhase1 && supported != nil && supported() {
+				if hdrErr := stream.SendHeader(metadata.Pairs(
+					searchreducestream.StrictGroupPhase1HeaderKey,
+					searchreducestream.StrictGroupPhase1HeaderSupportedValue,
+				)); hdrErr != nil {
+					return hdrErr
+				}
+			}
+		}
+		return sendChunk(chunk)
+	}
+	setTruncatedTrailer := func(truncated bool) {
+		if strictPhase1 && truncated {
+			stream.SetTrailer(metadata.Pairs(
+				searchreducestream.StrictGroupPhase1TruncatedTrailerKey, "1",
+			))
+		}
+	}
+
 	var result *internalpb.SearchResults
 	if worker {
-		result, err = node.SearchSegments(stream.Context(), req)
+		rs, used, openErr := node.openGroupBySearchSegmentsStream(streamCtx, req, request.GetChunkBytes())
+		if openErr != nil {
+			return stream.Send(&internalpb.SearchResults{Status: merr.Status(openErr)})
+		}
+		if used {
+			defer rs.Close()
+			phase1Meta, hasPhase1Meta := rs.(searchreducestream.StrictGroupPhase1Meta)
+			for {
+				if waitErr := gate.Wait(); waitErr != nil {
+					if errors.Is(waitErr, io.EOF) {
+						return nil
+					}
+					return waitErr
+				}
+				chunk, recvErr := rs.Recv()
+				if errors.Is(recvErr, io.EOF) {
+					setTruncatedTrailer(hasPhase1Meta && phase1Meta.StrictGroupPhase1Truncated())
+					return nil
+				}
+				if recvErr != nil {
+					if merr.IsMilvusError(recvErr) {
+						return stream.Send(&internalpb.SearchResults{Status: merr.Status(recvErr)})
+					}
+					return recvErr
+				}
+				if sendErr := sendWithHeader(func() bool {
+					return hasPhase1Meta && phase1Meta.StrictGroupPhase1Supported()
+				}, chunk); sendErr != nil {
+					return sendErr
+				}
+			}
+		}
+		result, err = node.SearchSegments(streamCtx, req)
 	} else {
 		if paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() < 1 {
 			return status.Error(codes.Unimplemented, "partial-result Search requires Batch")
 		}
 		if !req.GetReq().GetIsAdvanced() || searchreducestream.CanStreamHybrid(req.GetReq()) {
-			result, err = node.searchRequest(stream.Context(), req, request.GetChunkBytes(), stream.Send)
+			send := sendChunk
+			if strictPhase1 {
+				send = func(chunk *internalpb.SearchResults) error {
+					return sendWithHeader(phase1Tracker.Supported, chunk)
+				}
+			}
+			result, err = node.searchRequest(streamCtx, req, request.GetChunkBytes(), send)
 			if err == nil && result == nil {
+				setTruncatedTrailer(phase1Tracker.Truncated())
 				return nil
 			}
 		} else {
-			result, err = node.Search(stream.Context(), req)
+			result, err = node.Search(streamCtx, req)
 		}
 	}
 	if err != nil {
@@ -1073,7 +1188,29 @@ func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer,
 	if req.GetReq().GetIsAdvanced() {
 		err = searchreducestream.SplitHybridSearchResult(result, int(request.GetChunkBytes()), stream.Send)
 	} else {
-		err = searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(request.GetChunkBytes()), stream.Send)
+		errPullStopped := errors.New("search stream pull stopped")
+		send := func(chunk *internalpb.SearchResults) error {
+			return sendWithHeader(phase1Tracker.Supported, chunk)
+		}
+		if gate != nil {
+			baseSend := send
+			send = func(chunk *internalpb.SearchResults) error {
+				if waitErr := gate.Wait(); waitErr != nil {
+					if errors.Is(waitErr, io.EOF) {
+						return errPullStopped
+					}
+					return waitErr
+				}
+				return baseSend(chunk)
+			}
+		}
+		err = searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(request.GetChunkBytes()), send)
+		if errors.Is(err, errPullStopped) {
+			return nil
+		}
+		if err == nil {
+			setTruncatedTrailer(phase1Tracker.Truncated())
+		}
 	}
 	if merr.IsMilvusError(err) {
 		return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})

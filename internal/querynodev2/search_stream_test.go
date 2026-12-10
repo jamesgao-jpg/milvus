@@ -18,8 +18,10 @@ package querynodev2
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,4 +339,201 @@ func TestQueryReduceStreamWorkerClearsOnGRPCNotInMemory(t *testing.T) {
 	require.NoError(t, inMemStream.Close())
 	require.Equal(t, []string{"val-a", "val-b"}, gotInMem)
 	require.Equal(t, []string{"val-a", "val-b"}, current.GetFieldsData()[0].GetScalars().GetStringData().GetData())
+}
+
+type pullCountSearchStream struct {
+	chunks []*internalpb.SearchResults
+	idx    int
+	pulls  *atomic.Int64
+	closed *atomic.Bool
+}
+
+func (s *pullCountSearchStream) Recv() (*internalpb.SearchResults, error) {
+	if s.idx >= len(s.chunks) {
+		return nil, io.EOF
+	}
+	s.pulls.Add(1)
+	c := s.chunks[s.idx]
+	s.idx++
+	return c, nil
+}
+
+func (s *pullCountSearchStream) Close() error {
+	if s.closed != nil {
+		s.closed.Store(true)
+	}
+	return nil
+}
+
+func (s *pullCountSearchStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
+type legacyPushOnlySearchServer struct {
+	querypb.UnimplementedQueryNodeServer
+	chunks []*internalpb.SearchResults
+}
+
+func (s *legacyPushOnlySearchServer) SearchSegmentsStream(stream querypb.QueryNode_SearchSegmentsStreamServer) error {
+	if _, err := stream.Recv(); err != nil {
+		return err
+	}
+	// Simulates an older server that ignores search-stream-pull metadata and
+	// pushes every chunk immediately without calling stream.Recv() again.
+	for _, c := range s.chunks {
+		if err := stream.Send(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func makeTinySearchChunk(pk int64, score float32) *internalpb.SearchResults {
+	return &internalpb.SearchResults{
+		Status: merr.Success(), NumQueries: 1, TopK: 5, MetricType: "IP",
+		ResultData: &schemapb.SearchResultData{
+			NumQueries: 1, TopK: 5, Topks: []int64{1}, Scores: []float32{score},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{pk}}}},
+		},
+	}
+}
+
+func TestSearchSegmentsStreamPullCredits(t *testing.T) {
+	var pulls atomic.Int64
+	var closed atomic.Bool
+	node := &QueryNode{}
+	patch := mockey.Mock((*QueryNode).openGroupBySearchSegmentsStream).To(
+		func(_ *QueryNode, _ context.Context, _ *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, bool, error) {
+			chunks := []*internalpb.SearchResults{
+				makeTinySearchChunk(1, 0.9),
+				makeTinySearchChunk(2, 0.8),
+				makeTinySearchChunk(3, 0.7),
+				makeTinySearchChunk(4, 0.6),
+				makeTinySearchChunk(5, 0.5),
+			}
+			return &pullCountSearchStream{chunks: chunks, pulls: &pulls, closed: &closed}, true, nil
+		},
+	).Build()
+	defer patch.UnPatch()
+
+	listener := bufconn.Listen(1 << 16)
+	server := grpc.NewServer()
+	querypb.RegisterQueryNodeServer(server, node)
+	go server.Serve(listener)
+	defer server.Stop()
+
+	conn, err := grpc.NewClient("passthrough:///querynode-pull",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	client := querypb.NewQueryNodeClient(conn)
+	req := &querypb.SearchRequest{
+		Req:         &internalpb.SearchRequest{Nq: 1, Topk: 5, GroupByFieldId: 101},
+		DmlChannels: []string{"ch"}, Scope: querypb.DataScope_Historical, SegmentIDs: []int64{1},
+	}
+
+	t.Run("losing_worker_stops_after_one_pull", func(t *testing.T) {
+		pulls.Store(0)
+		closed.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		stream, err := searchreducestream.OpenWorkerSearchStream(searchreducestream.WithPullCredits(ctx), client, req, 1024)
+		require.NoError(t, err)
+
+		first, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, []int64{1}, first.GetResultData().GetIds().GetIntId().GetData())
+
+		// Even with 24-byte payloads (far below HTTP/2 window), the server must
+		// remain paused after Chunk 1 without pulling Chunk 2.
+		time.Sleep(30 * time.Millisecond)
+		require.Equal(t, int64(1), pulls.Load())
+
+		require.NoError(t, stream.Close())
+		require.Eventually(t, closed.Load, time.Second, 5*time.Millisecond)
+		require.Equal(t, int64(1), pulls.Load())
+	})
+
+	t.Run("winning_worker_pulls_on_demand_to_eof", func(t *testing.T) {
+		pulls.Store(0)
+		closed.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		stream, err := searchreducestream.OpenWorkerSearchStream(searchreducestream.WithPullCredits(ctx), client, req, 1024)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		for want := int64(1); want <= 5; want++ {
+			chunk, err := stream.Recv()
+			require.NoError(t, err)
+			require.Equal(t, []int64{want}, chunk.GetResultData().GetIds().GetIntId().GetData())
+			require.Equal(t, want, pulls.Load())
+		}
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, int64(5), pulls.Load())
+	})
+
+	t.Run("legacy_push_client_unchanged", func(t *testing.T) {
+		pulls.Store(0)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		stream, err := searchreducestream.OpenWorkerSearchStream(ctx, client, req, 1024)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		var got []int64
+		for {
+			chunk, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+			got = append(got, chunk.GetResultData().GetIds().GetIntId().GetData()...)
+		}
+		require.Equal(t, []int64{1, 2, 3, 4, 5}, got)
+	})
+
+	t.Run("new_pull_client_against_old_push_server", func(t *testing.T) {
+		oldListener := bufconn.Listen(1 << 16)
+		oldServer := grpc.NewServer()
+		querypb.RegisterQueryNodeServer(oldServer, &legacyPushOnlySearchServer{
+			chunks: []*internalpb.SearchResults{makeTinySearchChunk(10, 0.9), makeTinySearchChunk(20, 0.8)},
+		})
+		go oldServer.Serve(oldListener)
+		defer oldServer.Stop()
+
+		oldConn, err := grpc.NewClient("passthrough:///old-push-server",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return oldListener.DialContext(ctx)
+			}))
+		require.NoError(t, err)
+		defer oldConn.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		stream, err := searchreducestream.OpenWorkerSearchStream(searchreducestream.WithPullCredits(ctx), querypb.NewQueryNodeClient(oldConn), req, 1024)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		var got []int64
+		for {
+			chunk, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+			got = append(got, chunk.GetResultData().GetIds().GetIntId().GetData()...)
+		}
+		require.Equal(t, []int64{10, 20}, got)
+	})
 }

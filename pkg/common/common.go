@@ -375,6 +375,8 @@ const (
 	StrictGroupStrategyKey              = "strict_group_strategy"
 	StrictGroupPhase1CandidateWeightKey = "strict_group_phase1_candidate_weight"
 	StrictGroupSkipRefineKey            = "strict_group_skip_refine"
+	StrictGroupPhase1OnlyKey            = "strict_group_phase1_only"
+	StrictGroupBackfillKey              = "strict_group_backfill"
 
 	GlobalRefineKey    = "global_refine"
 	SearchTopkRatioKey = "search_topk_ratio"

@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
@@ -462,4 +463,241 @@ func TestDelegatorStreamUnavailableSegmentError(t *testing.T) {
 			require.Equal(t, tc.retryable, merr.IsRetryableErr(err))
 		})
 	}
+}
+
+type fakePullServerStream struct {
+	ctx   context.Context
+	pulls chan struct{}
+}
+
+func (s *fakePullServerStream) Context() context.Context { return s.ctx }
+
+func (s *fakePullServerStream) Recv() (*querypb.SearchStreamRequest, error) {
+	select {
+	case _, ok := <-s.pulls:
+		if !ok {
+			return nil, io.EOF
+		}
+		return &querypb.SearchStreamRequest{}, nil
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	}
+}
+
+type countingSearchChunks struct {
+	chunks []*internalpb.SearchResults
+	pulls  *atomic.Int64
+}
+
+func (s *countingSearchChunks) Recv() (*internalpb.SearchResults, error) {
+	if len(s.chunks) == 0 {
+		return nil, io.EOF
+	}
+	s.pulls.Add(1)
+	next := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return next, nil
+}
+
+func (s *countingSearchChunks) Close() error { return nil }
+
+func (s *countingSearchChunks) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
+func TestDelegatorSearchStreamPullCreditsPropagatesToWorkers(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+		FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
+	}}}
+	schemaPatch := mockey.Mock((*segments.Collection).Schema).Return(schema).Build()
+	defer schemaPatch.UnPatch()
+
+	inCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(searchreducestream.SearchStreamPullMetadataKey, "1"))
+	pullsCh := make(chan struct{})
+	gate := searchreducestream.NewPullGate(&fakePullServerStream{ctx: inCtx, pulls: pullsCh})
+	require.NotNil(t, gate)
+	ctx := searchreducestream.WithPullGate(inCtx, gate)
+
+	var workerPulls atomic.Int64
+	workerStream := &countingSearchChunks{
+		chunks: []*internalpb.SearchResults{
+			{
+				Status: merr.Success(), NumQueries: 1, TopK: 2, MetricType: "IP",
+				ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{0.9},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+				},
+			},
+			{
+				Status: merr.Success(), NumQueries: 1, TopK: 2, MetricType: "IP",
+				ResultData: &schemapb.SearchResultData{
+					NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{0.8},
+					Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2}}}},
+				},
+			},
+		},
+		pulls: &workerPulls,
+	}
+	w := cluster.NewMockWorker(t)
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 2}}
+	w.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1)).RunAndReturn(func(wCtx context.Context, _ *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+		require.True(t, searchreducestream.PullCreditsEnabled(wCtx), "delegator must propagate pull credits to workers")
+		return workerStream, nil
+	}).Once()
+
+	sentCh := make(chan *internalpb.SearchResults, 4)
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(
+			ctx, req, 1, []subTask[*querypb.SearchRequest]{{worker: w, req: req, targetID: 1}},
+			func(chunk *internalpb.SearchResults) error {
+				sentCh <- chunk
+				return nil
+			},
+		)
+		doneCh <- err
+	}()
+
+	chunk1 := <-sentCh
+	require.Equal(t, []int64{1}, chunk1.GetResultData().GetIds().GetIntId().GetData())
+	// Delegator must NOT pull Chunk 2 from worker until Proxy grants a credit.
+	time.Sleep(25 * time.Millisecond)
+	require.Equal(t, int64(1), workerPulls.Load())
+
+	// Closing pullsCh simulates client EOF (early stop): delegator must exit cleanly without pulling Chunk 2.
+	close(pullsCh)
+	require.NoError(t, <-doneCh)
+	require.Equal(t, int64(1), workerPulls.Load())
+}
+
+type strictPhase1WorkerStream struct {
+	chunks    []*internalpb.SearchResults
+	supported bool
+	truncated bool
+	pulls     *atomic.Int64
+}
+
+func (s *strictPhase1WorkerStream) StrictGroupPhase1Supported() bool { return s.supported }
+func (s *strictPhase1WorkerStream) StrictGroupPhase1Truncated() bool { return s.truncated }
+func (s *strictPhase1WorkerStream) Recv() (*internalpb.SearchResults, error) {
+	if len(s.chunks) == 0 {
+		return nil, io.EOF
+	}
+	if s.pulls != nil {
+		s.pulls.Add(1)
+	}
+	next := s.chunks[0]
+	s.chunks = s.chunks[1:]
+	return next, nil
+}
+func (s *strictPhase1WorkerStream) Close() error { return nil }
+func (s *strictPhase1WorkerStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
+func TestDelegatorStrictGroupPhase1AggregationAndRollingUpgrade(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "grp", DataType: schemapb.DataType_Int64},
+	}}
+	schemaPatch := mockey.Mock((*segments.Collection).Schema).Return(schema).Build()
+	defer schemaPatch.UnPatch()
+
+	makeGroupedRes := func(pks []int64, scores []float32, groups []int64, topK int64) *internalpb.SearchResults {
+		gb, err := typeutil.NewFieldDataBuilder(schemapb.DataType_Int64, true, len(groups))
+		require.NoError(t, err)
+		for _, g := range groups {
+			gb.Add(g)
+		}
+		field := gb.Build()
+		field.FieldId = 101
+		field.FieldName = "grp"
+		return &internalpb.SearchResults{
+			Status: merr.Success(), NumQueries: 1, TopK: topK, MetricType: "IP",
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 1, TopK: topK, Topks: []int64{int64(len(pks))},
+				Scores:             scores,
+				Ids:                &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+				GroupByFieldValues: []*schemapb.FieldData{field},
+			},
+		}
+	}
+
+	t.Run("all_supported_stops_at_topK_groups_and_propagates_truncation", func(t *testing.T) {
+		tracker := searchreducestream.NewStrictGroupPhase1Tracker()
+		ctx := searchreducestream.WithStrictGroupPhase1Tracker(
+			searchreducestream.WithStrictGroupPhase1OnlyLocal(context.Background()),
+			tracker,
+		)
+		var pullsA, pullsB atomic.Int64
+		wA, wB := cluster.NewMockWorker(t), cluster.NewMockWorker(t)
+		req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 3, GroupByFieldId: 101, GroupSize: 3}}
+		wA.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1024)).RunAndReturn(func(wCtx context.Context, _ *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+			require.True(t, searchreducestream.StrictGroupPhase1OnlyEnabled(wCtx))
+			return &strictPhase1WorkerStream{
+				supported: true, truncated: true, pulls: &pullsA,
+				chunks: []*internalpb.SearchResults{makeGroupedRes([]int64{1}, []float32{0.9}, []int64{10}, 3)},
+			}, nil
+		}).Once()
+		wB.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1024)).RunAndReturn(func(wCtx context.Context, _ *querypb.SearchRequest, _ int32) (searchreducestream.ReduceStream, error) {
+			require.True(t, searchreducestream.StrictGroupPhase1OnlyEnabled(wCtx))
+			return &strictPhase1WorkerStream{
+				supported: true, truncated: false, pulls: &pullsB,
+				chunks: []*internalpb.SearchResults{makeGroupedRes([]int64{2}, []float32{0.8}, []int64{20}, 3)},
+			}, nil
+		}).Once()
+
+		var sent int
+		_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(
+			ctx, req, 1024,
+			[]subTask[*querypb.SearchRequest]{{worker: wA, req: req, targetID: 1}, {worker: wB, req: req, targetID: 2}},
+			func(chunk *internalpb.SearchResults) error {
+				require.True(t, tracker.Supported(), "supported must be set before sending Chunk 1")
+				sent++
+				return nil
+			},
+		)
+		require.NoError(t, err)
+		require.Equal(t, 1, sent)
+		require.True(t, tracker.Supported())
+		require.True(t, tracker.Truncated(), "OR across workers must mark truncated")
+	})
+
+	t.Run("mixed_old_worker_clears_supported_and_keeps_full_window", func(t *testing.T) {
+		tracker := searchreducestream.NewStrictGroupPhase1Tracker()
+		ctx := searchreducestream.WithStrictGroupPhase1Tracker(
+			searchreducestream.WithStrictGroupPhase1OnlyLocal(context.Background()),
+			tracker,
+		)
+		wNew, wOld := cluster.NewMockWorker(t), cluster.NewMockWorker(t)
+		req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 2, GroupByFieldId: 101, GroupSize: 2}}
+		wNew.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1024)).Return(&strictPhase1WorkerStream{
+			supported: true,
+			chunks: []*internalpb.SearchResults{
+				makeGroupedRes([]int64{1, 2}, []float32{0.9, 0.7}, []int64{10, 10}, 2),
+			},
+		}, nil).Once()
+		wOld.EXPECT().SearchSegmentsStream(mock.Anything, req, int32(1024)).Return(&strictPhase1WorkerStream{
+			supported: false,
+			chunks: []*internalpb.SearchResults{
+				makeGroupedRes([]int64{3, 4}, []float32{0.8, 0.6}, []int64{20, 20}, 2),
+			},
+		}, nil).Once()
+
+		var totalHits int
+		_, err := (&shardDelegator{collection: &segments.Collection{}}).reduceSearchStreams(
+			ctx, req, 1024,
+			[]subTask[*querypb.SearchRequest]{{worker: wNew, req: req, targetID: 1}, {worker: wOld, req: req, targetID: 2}},
+			func(chunk *internalpb.SearchResults) error {
+				require.False(t, tracker.Supported(), "any unsupported worker must clear supported before Chunk 1")
+				totalHits += len(chunk.GetResultData().GetScores())
+				return nil
+			},
+		)
+		require.NoError(t, err)
+		require.False(t, tracker.Supported())
+		require.Equal(t, 4, totalHits, "without stopOnGroupCount, reducer must keep all topK*groupSize hits")
+	})
 }

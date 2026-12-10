@@ -2685,8 +2685,10 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	EnableReduceStream            ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes        ParamItem `refreshable:"true"`
+	EnableReduceStreamPullCredits ParamItem `refreshable:"true"`
+	EnableTwoRoundStrictGroup     ParamItem `refreshable:"true"`
 
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
@@ -2800,6 +2802,22 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+	p.EnableReduceStreamPullCredits = ParamItem{
+		Key:          "proxy.reduceStream.enablePullCredits",
+		Version:      "3.0.9",
+		DefaultValue: "false",
+		Doc:          "Enable bidirectional pull pacing on SearchStream and SearchSegmentsStream so remote workers and delegators pause between Chunks.",
+		Export:       true,
+	}
+	p.EnableReduceStreamPullCredits.Init(base.mgr)
+	p.EnableTwoRoundStrictGroup = ParamItem{
+		Key:          "proxy.reduceStream.enableTwoRoundStrictGroup",
+		Version:      "3.0.9",
+		DefaultValue: "false",
+		Doc:          "Enable Proxy-orchestrated two-round strict_group_size execution using streaming Phase 1 group discovery and targeted Phase 2 PerGroup backfill.",
+		Export:       true,
+	}
+	p.EnableTwoRoundStrictGroup.Init(base.mgr)
 
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
@@ -4466,6 +4484,7 @@ type queryNodeConfig struct {
 	StrictGroupStrategy              ParamItem `refreshable:"true"`
 	StrictGroupPhase1CandidateWeight ParamItem `refreshable:"true"`
 	StrictGroupSkipRefine            ParamItem `refreshable:"true"`
+	GroupBySegmentIteratorBatchSize  ParamItem `refreshable:"true"`
 	SoPath                           ParamItem `refreshable:"false"`
 
 	// stats
@@ -4712,6 +4731,12 @@ func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
 		Doc: "Skip query-time refinement consistently in both phases of single-query strict grouping with group size greater than one. May reduce recall.",
 	}
 	p.StrictGroupSkipRefine.Init(base.mgr)
+	p.GroupBySegmentIteratorBatchSize = ParamItem{
+		Key:     "queryNode.groupBy.segmentIteratorBatchSize",
+		Version: "3.0.9", DefaultValue: "0", Export: true,
+		Doc: "Accepted hits per native pull for sealed indexed Search Group By segment iterators; zero disables lazy segment iteration.",
+	}
+	p.GroupBySegmentIteratorBatchSize.Init(base.mgr)
 	p.IDFPreload = ParamItem{
 		Key:          "queryNode.idfOracle.preload",
 		Version:      "2.6.8",

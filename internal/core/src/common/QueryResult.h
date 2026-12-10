@@ -395,6 +395,7 @@ struct SearchResult {
     BitsetView vector_search_base_filter_view_{};
     std::shared_ptr<const void> vector_search_filter_owner_{};
     bool allow_filtered_vector_search_{true};
+    bool strict_group_phase1_truncated_{false};
 
     // For two-stage search: count of rows that pass the filter in this segment
     // Set to -1 when not applicable (normal search mode)

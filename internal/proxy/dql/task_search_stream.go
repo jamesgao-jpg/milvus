@@ -20,7 +20,9 @@ import (
 	"context"
 	"io"
 	"math"
+	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -37,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (t *SearchTask) supportsStreamingReduce() bool {
@@ -56,17 +59,29 @@ func (t *SearchTask) executeSearchStream(ctx context.Context, workload shardclie
 	if err != nil {
 		return err
 	}
+	pullCredits := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.GetAsBool() && !t.GetIsAdvanced()
+	twoRoundStrictGroup := t.canUseTwoRoundStrictGroup()
 	invalidate := func() {
 		if t.shardClientMgr != nil {
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
 	}
-	return runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
-		return t.executeSearchStreamAttempt(ctx, workload, pk.GetDataType(), chunkBytes)
+	err = runReduceStreamWithRetry(ctx, invalidate, func() (bool, error) {
+		if twoRoundStrictGroup {
+			return t.executeTwoRoundStrictGroupAttempt(ctx, workload, pk.GetDataType(), chunkBytes, pullCredits)
+		}
+		return t.executeSearchStreamAttempt(ctx, workload, pk.GetDataType(), chunkBytes, pullCredits)
 	})
+	if twoRoundStrictGroup && errors.Is(err, errFallbackTwoRoundStrictGroup) {
+		// A segment could not serve Round 2 backfill (e.g., missing raw scalar
+		// column for BuildGroupOffsets). Fall back cleanly to standard Batch.
+		workload.Hedgeable = true
+		return t.executeSearch(ctx, workload)
+	}
+	return err
 }
 
-func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, pkType schemapb.DataType, chunkBytes int64) (bool, error) {
+func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload shardclient.CollectionWorkLoad, pkType schemapb.DataType, chunkBytes int64, pullCredits bool) (bool, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -76,6 +91,9 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 	// Serial overload failover only; openSearchStream does not publish via CommitAttempt.
 	workload.OverloadRetryable = true
 	workload.Exec = func(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
+		if pullCredits {
+			ctx = searchreducestream.WithPullCredits(ctx)
+		}
 		stream, err := t.openSearchStream(ctx, qn, nodeID, channel, int32(min(chunkBytes, math.MaxInt32)))
 		if err != nil {
 			return err
@@ -134,6 +152,17 @@ func (t *SearchTask) executeSearchStreamAttempt(ctx context.Context, workload sh
 		return true, nil
 	}
 	result, err := consumeSearchResultStream(ctx, searchreducestream.NewReduceStream(t.SearchRequest, streams, pkType, maxOutput, int(chunkBytes)))
+	if pullCredits || t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 {
+		mlog.Debug(ctx, "proxy search stream finished",
+			mlog.Int64("collectionID", t.GetCollectionID()),
+			mlog.Int64("topK", t.GetTopk()),
+			mlog.Int64("groupSize", t.GetGroupSize()),
+			mlog.Bool("pullCredits", pullCredits),
+			mlog.Int("shards", len(streams)),
+			mlog.Int64("remoteChunksConsumed", countConsumedRemoteChunks(streams)),
+			mlog.Err(err),
+		)
+	}
 	if err == nil && t.resultBuf != nil {
 		// The pipeline receives the bounded candidates in merge order. For
 		// grouped Search it applies the group offset, output order and aggregation.
@@ -208,18 +237,176 @@ func consumeSearchResultStream(ctx context.Context, reducer *searchreducestream.
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	if result != nil && !reducer.PreservesCandidates() {
+		sorted, sortErr := sortSearchResultDataIfNeeded(result.GetResultData())
+		if sortErr != nil {
+			return nil, sortErr
+		}
+		result.ResultData = sorted
+	}
 	return result, nil
+}
+
+// sortSearchResultDataIfNeeded restores per-query (score DESC, pk ASC,
+// elementIndex ASC) order when an upstream non-monotonic AnnIterator emits a
+// higher-scoring hit in a later pull. In the already-sorted case it performs
+// one O(K) pass and returns data unchanged with zero allocations.
+func sortSearchResultDataIfNeeded(data *schemapb.SearchResultData) (*schemapb.SearchResultData, error) {
+	scores := data.GetScores()
+	total := int64(len(scores))
+	if total <= 1 || int64(typeutil.GetSizeOfIDs(data.GetIds())) != total {
+		return data, nil
+	}
+
+	elems := data.GetElementIndices().GetData()
+	rowLess := func(a, b int64) bool {
+		if scores[a] != scores[b] {
+			return scores[a] > scores[b]
+		}
+		pkA := typeutil.GetPK(data.GetIds(), a)
+		pkB := typeutil.GetPK(data.GetIds(), b)
+		if typeutil.ComparePK(pkA, pkB) {
+			return true
+		}
+		if typeutil.ComparePK(pkB, pkA) {
+			return false
+		}
+		if int(a) < len(elems) && int(b) < len(elems) {
+			return elems[a] < elems[b]
+		}
+		return false
+	}
+
+	needsSort := false
+	var start int64
+	for _, count := range data.GetTopks() {
+		if count < 0 || start+count > total {
+			return data, nil
+		}
+		for row := start + 1; row < start+count; row++ {
+			if rowLess(row, row-1) {
+				needsSort = true
+				break
+			}
+		}
+		if needsSort {
+			break
+		}
+		start += count
+	}
+	if !needsSort {
+		return data, nil
+	}
+
+	order := make([]int64, total)
+	for i := range order {
+		order[i] = int64(i)
+	}
+	start = 0
+	for _, count := range data.GetTopks() {
+		if count > 1 {
+			sub := order[start : start+count]
+			sort.SliceStable(sub, func(i, j int) bool {
+				return rowLess(sub[i], sub[j])
+			})
+		}
+		start += count
+	}
+
+	sorted := &schemapb.SearchResultData{
+		NumQueries:       data.GetNumQueries(),
+		TopK:             data.GetTopK(),
+		Topks:            data.GetTopks(),
+		Ids:              &schemapb.IDs{},
+		Scores:           make([]float32, 0, len(order)),
+		FieldsData:       typeutil.PrepareResultFieldData(data.GetFieldsData(), total),
+		OutputFields:     data.GetOutputFields(),
+		PrimaryFieldName: data.GetPrimaryFieldName(),
+		AllSearchCount:   data.GetAllSearchCount(),
+		Recalls:          data.GetRecalls(),
+	}
+	var computer *typeutil.FieldDataIdxComputer
+	if len(sorted.FieldsData) > 0 {
+		computer = typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
+	}
+	for _, rowIdx := range order {
+		typeutil.AppendPKs(sorted.Ids, typeutil.GetPK(data.GetIds(), rowIdx))
+		sorted.Scores = append(sorted.Scores, scores[rowIdx])
+		if computer != nil {
+			typeutil.AppendFieldData(sorted.FieldsData, data.GetFieldsData(), rowIdx, computer.Compute(rowIdx)...)
+		}
+		if data.GetElementIndices() != nil {
+			if sorted.ElementIndices == nil {
+				sorted.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, len(order))}
+			}
+			sorted.ElementIndices.Data = append(sorted.ElementIndices.Data, elems[rowIdx])
+		}
+	}
+	if field := data.GetGroupByFieldValue(); field != nil {
+		reordered, err := permuteGroupByFieldData(field, order)
+		if err != nil {
+			return nil, err
+		}
+		sorted.GroupByFieldValue = reordered
+	}
+	if fields := data.GetGroupByFieldValues(); len(fields) > 0 {
+		sorted.GroupByFieldValues = make([]*schemapb.FieldData, 0, len(fields))
+		for _, field := range fields {
+			reordered, err := permuteGroupByFieldData(field, order)
+			if err != nil {
+				return nil, err
+			}
+			sorted.GroupByFieldValues = append(sorted.GroupByFieldValues, reordered)
+		}
+	}
+	return sorted, nil
+}
+
+func permuteGroupByFieldData(field *schemapb.FieldData, order []int64) (*schemapb.FieldData, error) {
+	iter := typeutil.GetDataIterator(field)
+	builder, err := typeutil.NewFieldDataBuilder(field.GetType(), true, len(order))
+	if err != nil {
+		return nil, err
+	}
+	valid := typeutil.GetFieldDataValidData(field)
+	var newValid []bool
+	if len(valid) != 0 {
+		newValid = make([]bool, len(order))
+	}
+	for i, row := range order {
+		builder.Add(iter(int(row)))
+		if len(valid) != 0 {
+			newValid[i] = valid[row]
+		}
+	}
+	out := builder.Build()
+	out.FieldId, out.FieldName = field.GetFieldId(), field.GetFieldName()
+	if len(newValid) != 0 {
+		typeutil.SetFieldDataValidData(out, newValid)
+	}
+	return out, nil
 }
 
 func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeClient, nodeID int64, channel string, chunkBytes int32) (*grpcSearchStream, error) {
 	req := t.shardSearchRequest(nodeID, channel)
+	pullCredits := searchreducestream.PullCreditsEnabled(ctx)
+	strictPhase1 := searchreducestream.StrictGroupPhase1OnlyEnabled(ctx)
+	if strictPhase1 {
+		req.EnableExprCache = true
+	}
 	ctx = retry.WithMaxAttemptsContext(ctx, 1)
 	rpcCtx, cancel := context.WithCancel(ctx)
+	if pullCredits {
+		rpcCtx = searchreducestream.WithPullCredits(rpcCtx)
+	}
+	if strictPhase1 {
+		rpcCtx = searchreducestream.WithStrictGroupPhase1Only(rpcCtx)
+	}
 	rpc, err := qn.SearchStream(rpcCtx)
 	if err == nil {
 		err = rpc.Send(&querypb.SearchStreamRequest{Request: req, ChunkBytes: chunkBytes})
 	}
-	if err == nil {
+	if err == nil && !pullCredits {
 		err = rpc.CloseSend()
 	}
 	var first *internalpb.SearchResults
@@ -232,6 +419,7 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		// During a rolling upgrade, an older leader can serve its unary result.
 		cancel()
 		rpc = nil
+		pullCredits = false
 		first, err = qn.Search(ctx, req)
 	}
 	if err != nil {
@@ -256,8 +444,21 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 		}
 		return nil, err
 	}
+	phase1Supported := false
+	if rpc != nil && strictPhase1 {
+		if hdr, hdrErr := rpc.Header(); hdrErr == nil {
+			phase1Supported = searchreducestream.HasStrictGroupPhase1SupportedHeader(hdr)
+		}
+	}
 	t.queryChannelsNode.Insert(channel, nodeID)
-	stream := &grpcSearchStream{rpc: rpc, first: first, cancel: cancel}
+	stream := &grpcSearchStream{
+		rpc:             rpc,
+		first:           first,
+		cancel:          cancel,
+		pullCredits:     pullCredits,
+		phase1Supported: phase1Supported,
+	}
+	stream.chunksReceived.Store(1)
 	if rpc != nil && first.GetIsAdvanced() && first.GetCostAggregation() == nil {
 		// A streaming Hybrid leader sends per-sub-search Chunks before all
 		// sub-searches finish; its combined cost arrives in the trailing summary.
@@ -271,10 +472,32 @@ func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeCli
 // grpcSearchStream retains the first Chunk read inside the leader retry
 // callback. Once returned to the reducer, it never retries an individual RPC.
 type grpcSearchStream struct {
-	rpc        querypb.QueryNode_SearchStreamClient
-	first      *internalpb.SearchResults
-	cancel     context.CancelFunc
-	reportCost func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
+	rpc             querypb.QueryNode_SearchStreamClient
+	first           *internalpb.SearchResults
+	cancel          context.CancelFunc
+	pullCredits     bool
+	phase1Supported bool
+	phase1Truncated atomic.Bool
+	chunksReceived  atomic.Int64
+	reportCost      func(*internalpb.CostAggregation) // Only set for a live Hybrid leader until its summary arrives.
+}
+
+func countConsumedRemoteChunks(streams []searchreducestream.ReduceStream) int64 {
+	var total int64
+	for _, s := range streams {
+		if gs, ok := s.(*grpcSearchStream); ok {
+			total += gs.chunksReceived.Load()
+		}
+	}
+	return total
+}
+
+func (s *grpcSearchStream) StrictGroupPhase1Supported() bool {
+	return s.phase1Supported
+}
+
+func (s *grpcSearchStream) StrictGroupPhase1Truncated() bool {
+	return s.phase1Truncated.Load()
 }
 
 func (s *grpcSearchStream) TryRecv() (*internalpb.SearchResults, bool, error) {
@@ -293,7 +516,19 @@ func (s *grpcSearchStream) Recv() (*internalpb.SearchResults, error) {
 	if chunk, ok, err := s.TryRecv(); ok {
 		return chunk, err
 	}
+	if s.pullCredits {
+		// Send an empty SearchStreamRequest doorbell (+1 credit). Ignore send
+		// errors (such as io.EOF on an older push-mode leader that already
+		// finished) so rpc.Recv() returns the authoritative chunk, EOF, or error.
+		_ = s.rpc.Send(&querypb.SearchStreamRequest{})
+	}
 	chunk, err := s.rpc.Recv()
+	if err == nil {
+		s.chunksReceived.Add(1)
+	}
+	if errors.Is(err, io.EOF) && searchreducestream.HasStrictGroupPhase1TruncatedTrailer(s.rpc.Trailer()) {
+		s.phase1Truncated.Store(true)
+	}
 	if cost := chunk.GetCostAggregation(); err == nil && s.reportCost != nil && cost != nil {
 		s.reportCost(cost)
 		s.reportCost = nil
