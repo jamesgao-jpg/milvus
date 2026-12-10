@@ -313,11 +313,11 @@ func isEligibleGroupBySegmentIteratorRequest(req *querypb.SearchRequest) bool {
 	if queryInfoHasParam(qi, common.StrictGroupBackfillKey) {
 		return false
 	}
-	if qi.GetStrictGroupSize() {
+	if qi.GetStrictGroupSize() && max(int64(1), qi.GetGroupSize()) > 1 {
 		if !queryInfoHasBoolParam(qi, common.StrictGroupPhase1OnlyKey) {
 			return false
 		}
-		if ireq.GetNq() != 1 || qi.GetGroupSize() <= 1 {
+		if ireq.GetNq() != 1 {
 			return false
 		}
 		if _, ok := singleGroupByFieldID(qi); !ok {

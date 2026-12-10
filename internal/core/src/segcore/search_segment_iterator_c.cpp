@@ -445,14 +445,18 @@ class GroupBySegmentIterator {
             ThrowInfo(ErrorCode::Unsupported,
                       "group-by segment iterator requires group_by");
         }
+        const int64_t group_size =
+            std::max<int64_t>(1, search_info.group_size_);
+        const bool strict_multi_group =
+            search_info.strict_group_size_ && group_size > 1;
         const bool strict_phase1_only =
-            search_info.strict_group_size_ &&
+            strict_multi_group &&
             search_info.strict_group_phase1_only_ &&
             !search_info.strict_group_backfill_.has_value() &&
             search_info.strict_group_strategy_ ==
                 StrictGroupStrategy::PerGroup &&
             query::CanUseStrictGroupControls(search_info, ph.num_of_queries_);
-        if ((search_info.strict_group_size_ && !strict_phase1_only) ||
+        if ((strict_multi_group && !strict_phase1_only) ||
             search_info.strict_group_backfill_.has_value() ||
             search_info.iterative_filter_execution ||
             search_info.iterator_v2_info_.has_value() ||
@@ -461,8 +465,9 @@ class GroupBySegmentIterator {
             search_info.refine_topk_ratio_ != 0.0f ||
             search_info.element_level() || search_info.topk_ <= 0) {
             ThrowInfo(ErrorCode::Unsupported,
-                      "group-by segment iterator supports non-strict or "
-                      "phase1-only strict group-by search only");
+                      "group-by segment iterator supports non-strict, "
+                      "single-hit strict, or phase1-only strict group-by "
+                      "search only");
         }
         if (index::GetValueFromConfig<float>(search_info.search_params_, RADIUS)
                 .has_value() ||
@@ -518,8 +523,6 @@ class GroupBySegmentIterator {
         }
 
         const int64_t nq = ph.num_of_queries_;
-        const int64_t group_size =
-            std::max<int64_t>(1, search_info.group_size_);
         auto iter = std::make_unique<GroupBySegmentIterator>(
             sealed,
             pk_field_id,

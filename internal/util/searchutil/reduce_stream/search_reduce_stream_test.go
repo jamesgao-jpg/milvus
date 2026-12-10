@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -709,6 +710,177 @@ func (s *sliceSearchStream) Recv() (*internalpb.SearchResults, error) {
 func (s *sliceSearchStream) Close() error { return nil }
 func (s *sliceSearchStream) Interrupt() (*internalpb.SearchResults, error) {
 	return nil, merr.ErrServiceUnimplemented
+}
+
+type hookedSearchStream struct {
+	chunks []*internalpb.SearchResults
+	calls  atomic.Int32
+	onCall func(call int)
+}
+
+func (s *hookedSearchStream) Recv() (*internalpb.SearchResults, error) {
+	n := int(s.calls.Add(1))
+	if s.onCall != nil {
+		s.onCall(n)
+	}
+	if n > len(s.chunks) {
+		return nil, io.EOF
+	}
+	return s.chunks[n-1], nil
+}
+
+func (*hookedSearchStream) Close() error { return nil }
+func (*hookedSearchStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, merr.ErrServiceUnimplemented
+}
+
+func makeGroupedChunk(topK int64, pks []int64, scores []float32, groups []int64) *internalpb.SearchResults {
+	data := newSearchData(1, topK)
+	data.Topks[0] = int64(len(pks))
+	data.Ids = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}}
+	data.Scores = scores
+	data.GroupByFieldValue = &schemapb.FieldData{
+		Type:      schemapb.DataType_Int64,
+		FieldId:   101,
+		FieldName: "grp",
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: groups}},
+		}},
+	}
+	return &internalpb.SearchResults{Status: merr.Success(), MetricType: "COSINE", NumQueries: 1, TopK: topK, ResultData: data}
+}
+
+func TestOrderedReduceStreamDemandPrefill(t *testing.T) {
+	t.Run("clause1_active_watermark_prefills_hot_sibling_not_cold", func(t *testing.T) {
+		// topK=10, g=1, chunkLen=2 per child.
+		// Child 0: Pull #1 scores [0.99, 0.97], Pull #2 [0.89, 0.87]
+		// Child 1 (active): Pull #1 scores [0.98, 0.90] -> 1 of 2 consumed (remaining=1 <= 2/2) when child 0 empties!
+		// Child 2 (cold): Pull #1 scores [0.10, 0.09] -> 0 consumed (remaining=2) -> must NOT prefill!
+		ch0Pull2 := make(chan struct{})
+		ch1Pull2 := make(chan struct{})
+		release := make(chan struct{})
+
+		s0 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk(10, []int64{1, 2}, []float32{0.99, 0.97}, []int64{1, 2}),
+				makeGroupedChunk(10, []int64{3, 4}, []float32{0.89, 0.87}, []int64{3, 4}),
+				makeGroupedChunk(10, []int64{5, 6}, []float32{0.79, 0.77}, []int64{5, 6}),
+				makeGroupedChunk(10, []int64{7, 8}, []float32{0.69, 0.67}, []int64{7, 8}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch0Pull2)
+					<-release
+				}
+			},
+		}
+		s1 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk(10, []int64{11, 12}, []float32{0.98, 0.90}, []int64{11, 12}),
+				makeGroupedChunk(10, []int64{13, 14}, []float32{0.88, 0.80}, []int64{13, 14}),
+				makeGroupedChunk(10, []int64{15, 16}, []float32{0.78, 0.70}, []int64{15, 16}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch1Pull2)
+					<-release
+				}
+			},
+		}
+		s2 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk(10, []int64{21, 22}, []float32{0.10, 0.09}, []int64{21, 22}),
+				makeGroupedChunk(10, []int64{23, 24}, []float32{0.08, 0.07}, []int64{23, 24}),
+			},
+		}
+
+		req := &internalpb.SearchRequest{Nq: 1, Topk: 10, GroupByFieldId: 101, GroupSize: 1}
+		rs := NewShardReduceStream(req, []ReduceStream{s0, s1, s2}, schemapb.DataType_Int64, 1<<20, 1<<20)
+		defer rs.Close()
+
+		done := make(chan error, 1)
+		var out *internalpb.SearchResults
+		go func() {
+			var err error
+			out, err = rs.Recv()
+			done <- err
+		}()
+
+		select {
+		case <-ch0Pull2:
+		case <-time.After(time.Second):
+			t.Fatal("child 0 pull #2 did not start")
+		}
+		select {
+		case <-ch1Pull2:
+		case <-time.After(time.Second):
+			t.Fatal("active sibling 1 did not prefill concurrently on <= 50% watermark")
+		}
+		close(release)
+		require.NoError(t, <-done)
+		require.Equal(t, int64(10), out.GetResultData().GetTopks()[0])
+		require.Equal(t, int32(1), s2.calls.Load(), "cold sibling 2 must stay at 1 pull")
+	})
+
+	t.Run("clause2_post_lock_drain_mode_prefills_untouched_siblings", func(t *testing.T) {
+		// topK=2, groupSize=3 (strict=false): topK*groupSize = 6 hits.
+		// Child 0 Pull #1 locks both groups (g=1 @ 0.99, g=2 @ 0.98) -> groupCount == topK!
+		// Child 1 Pull #1 still has 2/2 untouched hits (0.50, 0.40) -> Clause 2 must prefill Child 1
+		// concurrently with Child 0's Pull #2!
+		ch0Pull2 := make(chan struct{})
+		ch1Pull2 := make(chan struct{})
+		release := make(chan struct{})
+
+		s0 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk(2, []int64{1, 2}, []float32{0.99, 0.98}, []int64{1, 2}),
+				makeGroupedChunk(2, []int64{3}, []float32{0.90}, []int64{1}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch0Pull2)
+					<-release
+				}
+			},
+		}
+		s1 := &hookedSearchStream{
+			chunks: []*internalpb.SearchResults{
+				makeGroupedChunk(2, []int64{11, 12}, []float32{0.50, 0.40}, []int64{1, 2}),
+			},
+			onCall: func(call int) {
+				if call == 2 {
+					close(ch1Pull2)
+					<-release
+				}
+			},
+		}
+
+		req := &internalpb.SearchRequest{Nq: 1, Topk: 2, GroupByFieldId: 101, GroupSize: 3}
+		rs := NewShardReduceStream(req, []ReduceStream{s0, s1}, schemapb.DataType_Int64, 1<<20, 1<<20)
+		defer rs.Close()
+
+		done := make(chan error, 1)
+		var out *internalpb.SearchResults
+		go func() {
+			var err error
+			out, err = rs.Recv()
+			done <- err
+		}()
+
+		select {
+		case <-ch0Pull2:
+		case <-time.After(time.Second):
+			t.Fatal("child 0 pull #2 did not start")
+		}
+		select {
+		case <-ch1Pull2:
+		case <-time.After(time.Second):
+			t.Fatal("Clause 2 post-lock drain did not prefill untouched sibling 1 concurrently")
+		}
+		close(release)
+		require.NoError(t, <-done)
+		require.Equal(t, int64(5), out.GetResultData().GetTopks()[0])
+	})
 }
 
 func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
