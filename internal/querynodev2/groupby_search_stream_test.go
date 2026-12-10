@@ -97,7 +97,7 @@ func TestIsEligibleGroupBySegmentIteratorRequest(t *testing.T) {
 	filterOnly.FilterOnly = true
 	assert.False(t, isEligibleGroupBySegmentIteratorRequest(filterOnly))
 
-	// strict_group_size = true -> ineligible in Phase 1.
+	// strict_group_size = true with group_size > 1 -> ineligible in Phase 1.
 	strictReq := baseReq()
 	strictReq.Req.SerializedExprPlan = makeGroupByTestPlanBytes(t, &planpb.QueryInfo{
 		Topk:            10,
@@ -106,6 +106,16 @@ func TestIsEligibleGroupBySegmentIteratorRequest(t *testing.T) {
 		StrictGroupSize: true,
 	}, nil, nil)
 	assert.False(t, isEligibleGroupBySegmentIteratorRequest(strictReq))
+
+	// strict_group_size = true with group_size == 1 -> eligible in single-round Phase 1.
+	strictSingleReq := baseReq()
+	strictSingleReq.Req.SerializedExprPlan = makeGroupByTestPlanBytes(t, &planpb.QueryInfo{
+		Topk:            10,
+		GroupByFieldId:  101,
+		GroupSize:       1,
+		StrictGroupSize: true,
+	}, nil, nil)
+	assert.True(t, isEligibleGroupBySegmentIteratorRequest(strictSingleReq))
 
 	// Non-group-by plain ANN -> ineligible.
 	plain := baseReq()

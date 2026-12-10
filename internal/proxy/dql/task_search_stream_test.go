@@ -867,3 +867,81 @@ func TestSearchStreamPullCreditsProxyToggle(t *testing.T) {
 		require.Equal(t, 1, closeSendCalls)
 	})
 }
+
+func TestSortSearchResultDataIfNeeded(t *testing.T) {
+	t.Run("already_sorted_returns_same_pointer", func(t *testing.T) {
+		in := genSearchResultData(1, 3, []int64{10, 20, 30}, []float32{0.9, 0.8, 0.8})
+		in.Topks = []int64{3}
+		out, err := sortSearchResultDataIfNeeded(in)
+		require.NoError(t, err)
+		require.Same(t, in, out)
+	})
+
+	t.Run("reorders_cross_pull_inversions_with_nullable_group_fields", func(t *testing.T) {
+		// nq=2:
+		// q0 has scores [0.90, 0.80, 0.85, 0.80] with PKs [1, 4, 2, 3] -> sorted [1@0.90, 2@0.85, 3@0.80, 4@0.80]
+		// q1 has scores [0.70, 0.75] with PKs [20, 10] -> sorted [10@0.75, 20@0.70]
+		in := genSearchResultData(2, 4, []int64{1, 4, 2, 3, 20, 10}, []float32{0.90, 0.80, 0.85, 0.80, 0.70, 0.75})
+		in.Topks = []int64{4, 2}
+		in.FieldsData = []*schemapb.FieldData{
+			getFieldData("tag", 100, schemapb.DataType_Int64, []int64{100, 400, 200, 300, 2000, 1000}, 1),
+		}
+		in.GroupByFieldValue = getFieldData("g1", 101, schemapb.DataType_Int64, []int64{11, 44, 22, 33, 220, 110}, 1)
+		in.GroupByFieldValues = []*schemapb.FieldData{
+			getFieldData("g1", 101, schemapb.DataType_Int64, []int64{11, 44, 22, 33, 220, 110}, 1),
+			{
+				Type:      schemapb.DataType_VarChar,
+				FieldId:   102,
+				FieldName: "g_null",
+				ValidData: []bool{true, false, true, true, false, true},
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{
+						Data: []string{"a", "", "b", "c", "", "d"},
+					}},
+				}},
+			},
+		}
+
+		out, err := sortSearchResultDataIfNeeded(in)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2, 3, 4, 10, 20}, out.GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.90, 0.85, 0.80, 0.80, 0.75, 0.70}, out.GetScores())
+		require.Equal(t, []int64{100, 200, 300, 400, 1000, 2000}, out.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, []int64{11, 22, 33, 44, 110, 220}, out.GetGroupByFieldValue().GetScalars().GetLongData().GetData())
+		require.Equal(t, []int64{11, 22, 33, 44, 110, 220}, out.GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, []bool{true, true, true, false, true, false}, out.GetGroupByFieldValues()[1].GetValidData())
+		require.Equal(t, []string{"a", "b", "c", "", "d", ""}, out.GetGroupByFieldValues()[1].GetScalars().GetStringData().GetData())
+	})
+
+	t.Run("consumeSearchResultStream_sorts_non_monotonic_grouped_chunks", func(t *testing.T) {
+		c1 := &internalpb.SearchResults{
+			Status: merr.Success(), MetricType: "COSINE", NumQueries: 1, TopK: 3,
+			ResultData: func() *schemapb.SearchResultData {
+				d := genSearchResultData(1, 3, []int64{1, 2}, []float32{0.90, 0.70})
+				d.Topks = []int64{2}
+				d.GroupByFieldValue = getFieldData("grp", 101, schemapb.DataType_Int64, []int64{10, 20}, 1)
+				return d
+			}(),
+		}
+		c2 := &internalpb.SearchResults{
+			Status: merr.Success(), MetricType: "COSINE", NumQueries: 1, TopK: 3,
+			ResultData: func() *schemapb.SearchResultData {
+				d := genSearchResultData(1, 3, []int64{3}, []float32{0.85})
+				d.Topks = []int64{1}
+				d.GroupByFieldValue = getFieldData("grp", 101, schemapb.DataType_Int64, []int64{30}, 1)
+				return d
+			}(),
+		}
+		req := &internalpb.SearchRequest{Nq: 1, Topk: 3, GroupByFieldId: 101, GroupSize: 1}
+		leader := &testLeaderSearchStream{ctx: t.Context(), chunks: []*internalpb.SearchResults{c1, c2}}
+		stream := searchreducestream.NewReduceStream(req, []searchreducestream.ReduceStream{
+			&grpcSearchStream{rpc: leader, cancel: func() {}},
+		}, schemapb.DataType_Int64, 1<<20, 1<<20)
+		res, err := consumeSearchResultStream(t.Context(), stream)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 3, 2}, res.GetResultData().GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.90, 0.85, 0.70}, res.GetResultData().GetScores())
+		require.Len(t, res.GetResultData().GetGroupByFieldValues(), 1)
+		require.Equal(t, []int64{10, 30, 20}, res.GetResultData().GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
+	})
+}

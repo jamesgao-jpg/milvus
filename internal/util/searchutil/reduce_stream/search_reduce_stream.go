@@ -43,6 +43,7 @@ type orderedChildBuffer struct {
 	fields      *typeutil.FieldDataIdxComputer // Nullable field offsets for data.
 	query       int                            // Current query vector.
 	row         int64                          // Current row in data.
+	queryStart  int64                          // Inclusive start of the current query in data.
 	queryEnd    int64                          // Exclusive end of the current query in data.
 	first       bool                           // Whether the leader's metadata was received.
 	groupValues []func(int) any                // Group columns in request order for the current Chunk.
@@ -54,6 +55,7 @@ func (b *orderedChildBuffer) advanceQuery() {
 	for b.query < len(b.data.GetTopks()) && b.row == b.queryEnd {
 		b.query++
 		if b.query < len(b.data.GetTopks()) {
+			b.queryStart = b.queryEnd
 			b.queryEnd += b.data.Topks[b.query]
 		}
 	}
@@ -66,7 +68,7 @@ func (b *orderedChildBuffer) advanceQuery() {
 func (b *orderedChildBuffer) accept(data *schemapb.SearchResultData) {
 	b.data = data
 	b.fields = typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
-	b.query, b.row, b.queryEnd = 0, 0, 0
+	b.query, b.row, b.queryStart, b.queryEnd = 0, 0, 0, 0
 	if len(data.GetTopks()) > 0 {
 		b.queryEnd = data.Topks[0]
 	}
@@ -411,6 +413,12 @@ func (s *OrderedReduceStream) ReachedGroupLimit() bool {
 	return s.reachedGroupLimit
 }
 
+// PreservesCandidates reports whether this stream forwards raw candidates
+// without global score ordering (grouped Hybrid Search before fusion).
+func (s *OrderedReduceStream) PreservesCandidates() bool {
+	return s.preserveCandidates
+}
+
 func NewReduceStream(request *internalpb.SearchRequest, streams []ReduceStream, pkType schemapb.DataType, maxOutputBytes int64, chunkBytes int) *OrderedReduceStream {
 	s := &OrderedReduceStream{
 		childStreams: reduce.NewChildStreams(streams), childBuffers: make([]orderedChildBuffer, len(streams)),
@@ -544,11 +552,43 @@ merge:
 			}
 			return b.data != nil
 		}
+		var shouldPrefill func(int) bool
+		if len(s.groupByFieldIDs) > 0 && !s.preserveCandidates {
+			shouldPrefill = func(j int) bool {
+				b := &s.childBuffers[j]
+				if b.data == nil || b.query != q {
+					return false
+				}
+				queryLen := b.queryEnd - b.queryStart
+				if queryLen <= 0 {
+					return false
+				}
+				// Final-batch guard: do not trigger speculative prefill within
+				// one batch of WindowFull.
+				if s.groupSize == 1 || s.stopOnGroupCount {
+					if s.topK-s.groupCount <= queryLen {
+						return false
+					}
+				} else {
+					if s.topK*s.groupSize-s.emitted <= queryLen {
+						return false
+					}
+					// Clause 2: post-lock drain mode under non-strict g > 1.
+					if s.groupCount >= s.topK {
+						return true
+					}
+				}
+				// Clause 1: active-sibling <= 50% remaining watermark (with at
+				// least 1 hit already consumed so Pull #1 stays untouched).
+				remaining := b.queryEnd - b.row
+				return remaining < queryLen && remaining <= queryLen/2
+			}
+		}
 		// Skip surplus hits to reach the next vector. For the final vector,
 		// Proxy owns the stop decision; shard streams still bound their candidates.
 		finalVector := !s.dedupByPK && q == int(s.nq)-1
 		for !s.WindowFull(s.emitted) || (finalVector && s.groups == nil) {
-			if err := s.childStreams.ReceiveUntilReady(hasUnit, accept); err != nil {
+			if err := s.childStreams.ReceiveUntilReadyWithPrefill(hasUnit, accept, shouldPrefill); err != nil {
 				return nil, err
 			}
 			best := -1

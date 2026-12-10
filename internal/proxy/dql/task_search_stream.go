@@ -20,6 +20,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (t *SearchTask) supportsStreamingReduce() bool {
@@ -235,7 +237,154 @@ func consumeSearchResultStream(ctx context.Context, reducer *searchreducestream.
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	if result != nil && !reducer.PreservesCandidates() {
+		sorted, sortErr := sortSearchResultDataIfNeeded(result.GetResultData())
+		if sortErr != nil {
+			return nil, sortErr
+		}
+		result.ResultData = sorted
+	}
 	return result, nil
+}
+
+// sortSearchResultDataIfNeeded restores per-query (score DESC, pk ASC,
+// elementIndex ASC) order when an upstream non-monotonic AnnIterator emits a
+// higher-scoring hit in a later pull. In the already-sorted case it performs
+// one O(K) pass and returns data unchanged with zero allocations.
+func sortSearchResultDataIfNeeded(data *schemapb.SearchResultData) (*schemapb.SearchResultData, error) {
+	scores := data.GetScores()
+	total := int64(len(scores))
+	if total <= 1 || int64(typeutil.GetSizeOfIDs(data.GetIds())) != total {
+		return data, nil
+	}
+
+	elems := data.GetElementIndices().GetData()
+	rowLess := func(a, b int64) bool {
+		if scores[a] != scores[b] {
+			return scores[a] > scores[b]
+		}
+		pkA := typeutil.GetPK(data.GetIds(), a)
+		pkB := typeutil.GetPK(data.GetIds(), b)
+		if typeutil.ComparePK(pkA, pkB) {
+			return true
+		}
+		if typeutil.ComparePK(pkB, pkA) {
+			return false
+		}
+		if int(a) < len(elems) && int(b) < len(elems) {
+			return elems[a] < elems[b]
+		}
+		return false
+	}
+
+	needsSort := false
+	var start int64
+	for _, count := range data.GetTopks() {
+		if count < 0 || start+count > total {
+			return data, nil
+		}
+		for row := start + 1; row < start+count; row++ {
+			if rowLess(row, row-1) {
+				needsSort = true
+				break
+			}
+		}
+		if needsSort {
+			break
+		}
+		start += count
+	}
+	if !needsSort {
+		return data, nil
+	}
+
+	order := make([]int64, total)
+	for i := range order {
+		order[i] = int64(i)
+	}
+	start = 0
+	for _, count := range data.GetTopks() {
+		if count > 1 {
+			sub := order[start : start+count]
+			sort.SliceStable(sub, func(i, j int) bool {
+				return rowLess(sub[i], sub[j])
+			})
+		}
+		start += count
+	}
+
+	sorted := &schemapb.SearchResultData{
+		NumQueries:       data.GetNumQueries(),
+		TopK:             data.GetTopK(),
+		Topks:            data.GetTopks(),
+		Ids:              &schemapb.IDs{},
+		Scores:           make([]float32, 0, len(order)),
+		FieldsData:       typeutil.PrepareResultFieldData(data.GetFieldsData(), total),
+		OutputFields:     data.GetOutputFields(),
+		PrimaryFieldName: data.GetPrimaryFieldName(),
+		AllSearchCount:   data.GetAllSearchCount(),
+		Recalls:          data.GetRecalls(),
+	}
+	var computer *typeutil.FieldDataIdxComputer
+	if len(sorted.FieldsData) > 0 {
+		computer = typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
+	}
+	for _, rowIdx := range order {
+		typeutil.AppendPKs(sorted.Ids, typeutil.GetPK(data.GetIds(), rowIdx))
+		sorted.Scores = append(sorted.Scores, scores[rowIdx])
+		if computer != nil {
+			typeutil.AppendFieldData(sorted.FieldsData, data.GetFieldsData(), rowIdx, computer.Compute(rowIdx)...)
+		}
+		if data.GetElementIndices() != nil {
+			if sorted.ElementIndices == nil {
+				sorted.ElementIndices = &schemapb.LongArray{Data: make([]int64, 0, len(order))}
+			}
+			sorted.ElementIndices.Data = append(sorted.ElementIndices.Data, elems[rowIdx])
+		}
+	}
+	if field := data.GetGroupByFieldValue(); field != nil {
+		reordered, err := permuteGroupByFieldData(field, order)
+		if err != nil {
+			return nil, err
+		}
+		sorted.GroupByFieldValue = reordered
+	}
+	if fields := data.GetGroupByFieldValues(); len(fields) > 0 {
+		sorted.GroupByFieldValues = make([]*schemapb.FieldData, 0, len(fields))
+		for _, field := range fields {
+			reordered, err := permuteGroupByFieldData(field, order)
+			if err != nil {
+				return nil, err
+			}
+			sorted.GroupByFieldValues = append(sorted.GroupByFieldValues, reordered)
+		}
+	}
+	return sorted, nil
+}
+
+func permuteGroupByFieldData(field *schemapb.FieldData, order []int64) (*schemapb.FieldData, error) {
+	iter := typeutil.GetDataIterator(field)
+	builder, err := typeutil.NewFieldDataBuilder(field.GetType(), true, len(order))
+	if err != nil {
+		return nil, err
+	}
+	valid := typeutil.GetFieldDataValidData(field)
+	var newValid []bool
+	if len(valid) != 0 {
+		newValid = make([]bool, len(order))
+	}
+	for i, row := range order {
+		builder.Add(iter(int(row)))
+		if len(valid) != 0 {
+			newValid[i] = valid[row]
+		}
+	}
+	out := builder.Build()
+	out.FieldId, out.FieldName = field.GetFieldId(), field.GetFieldName()
+	if len(newValid) != 0 {
+		typeutil.SetFieldDataValidData(out, newValid)
+	}
+	return out, nil
 }
 
 func (t *SearchTask) openSearchStream(ctx context.Context, qn types.QueryNodeClient, nodeID int64, channel string, chunkBytes int32) (*grpcSearchStream, error) {

@@ -641,6 +641,37 @@ TEST(GroupBySegmentIteratorTest, RejectsIneligibleShapesWithUnsupported) {
         EXPECT_EQ(raw_iter, nullptr);
     }
 
+    // 1b. strict_group_size = true with group_size = 1 -> Supported (identical to non-strict g=1).
+    {
+        auto plan = BuildGroupByPlan(fx.schema,
+                                     "",
+                                     5,
+                                     knowhere::metric::L2,
+                                     "{\"ef\": 32}",
+                                     {fx.grp_int_fid},
+                                     /*group_size=*/1,
+                                     /*strict_group_size=*/true);
+        auto phg =
+            ParsePlaceholderGroup(plan.get(), phg_raw.SerializeAsString());
+        void* raw_iter = nullptr;
+        auto status =
+            AwaitFuture(AsyncOpenGroupBySegmentIterator(trace,
+                                                        fx.segment.get(),
+                                                        plan.get(),
+                                                        phg.get(),
+                                                        MAX_TIMESTAMP,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        false,
+                                                        5,
+                                                        2),
+                        &raw_iter);
+        ASSERT_EQ(status.error_code, Success);
+        ASSERT_NE(raw_iter, nullptr);
+        DeleteSearchSegmentIterator(raw_iter);
+    }
+
     // 2. Non-group-by plain ANN -> Unsupported.
     {
         ScopedSchemaHandle handle(*fx.schema);
