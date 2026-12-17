@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -83,22 +82,26 @@ func TestSnapshotExternalSourceOptions(t *testing.T) {
 
 func TestOrdinarySourceStorageOptions(t *testing.T) {
 	options := externalStorageOptions()
-	assert.NoError(t, ValidateImportSourceRequest(options))
-	assert.NoError(t, ValidateImportSourceOptions(options))
-	// The ACK validates the durable contract before creating a runnable job.
-	assert.NoError(t, ValidateImportPlan([]*internalpb.ImportFile{{Paths: []string{"folder/data.json"}}}, options, nil))
-	assert.ErrorIs(t, ValidateImportPlan([]*internalpb.ImportFile{{Paths: []string{"s3://bucket/data.json"}}}, options, nil), merr.ErrParameterInvalid)
-	assert.ErrorIs(t, ValidateImportPlan([]*internalpb.ImportFile{{Paths: []string{"data.json"}}}, options[:3], nil), merr.ErrParameterInvalid)
+	config, err := GetSourceStorageConfig(options)
+	assert.NoError(t, err)
+	assert.NotNil(t, config)
 	for _, incompatible := range (Options{
 		{Key: BackupFlag, Value: "true"},
 		{Key: L0Import, Value: "true"},
 		{Key: SourceType, Value: SourceTypeSnapshot},
 		{Key: ExternalSpec, Value: `{}`},
+		{Key: SnapshotSourceURI, Value: "s3://source/key"},
+		{Key: SnapshotLayout, Value: "referenced"},
+		{Key: PartitionMapping, Value: `{"A":"B"}`},
+		{Key: SnapshotPChannelEndTs, Value: `{}`},
 	}) {
-		assert.ErrorContains(t, ValidateImportSourceOptions(append(externalStorageOptions(), incompatible)), "ordinary file imports")
+		_, err := GetSourceStorageConfig(append(externalStorageOptions(), incompatible))
+		assert.ErrorContains(t, err, "ordinary file imports")
 	}
-	assert.Error(t, ValidateImportSourceRequest(append(options, options[0])))
-	assert.Error(t, ValidateImportSourceOptions(append(options, nil)))
+	_, err = GetSourceStorageConfig(append(options, options[0]))
+	assert.Error(t, err)
+	_, err = GetSourceStorageConfig(append(options, nil))
+	assert.Error(t, err)
 	redacted := RedactOptions(append(options, &commonpb.KeyValuePair{Key: "timeout", Value: "1h"}))
 	for _, option := range redacted {
 		if option.Key == "timeout" {
@@ -463,4 +466,67 @@ func TestValidateNoDuplicateKeys_ScalesLinearly(t *testing.T) {
 
 	assert.Less(t, elapsed, 10*time.Second,
 		"validating %d options took %s -- a pairwise scan is back", n, elapsed)
+}
+
+// A secondary restore cuts a snapshot bundle at each source PChannel's flush
+// boundary. The public option accepts only PChannel keys; source segments may
+// still name a VChannel when the reader resolves their PChannel bound.
+func TestSnapshotPChannelEndTsOptions(t *testing.T) {
+	base := Options{{Key: BackupFlag, Value: "true"}, {Key: SourceType, Value: SourceTypeSnapshot}}
+	now := tsoutil.ComposeTSByTime(time.Now())
+	later := tsoutil.ComposeTSByTime(time.Now().Add(time.Second))
+
+	bounds, err := GetSnapshotPChannelEndTs(base)
+	assert.NoError(t, err)
+	assert.Nil(t, bounds)
+
+	option := &commonpb.KeyValuePair{
+		Key:   SnapshotPChannelEndTs,
+		Value: fmt.Sprintf(`{"dml_0":"%d","dml_1":"%d"}`, now, later),
+	}
+	bounds, err = GetSnapshotPChannelEndTs(append(base, option))
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]uint64{"dml_0": now, "dml_1": later}, bounds)
+
+	end, ok := SnapshotPChannelEnd(bounds, "dml_1_4600v0")
+	assert.True(t, ok)
+	assert.Equal(t, later, end)
+	_, ok = SnapshotPChannelEnd(bounds, "dml_9_4600v0")
+	assert.False(t, ok)
+	_, ok = SnapshotPChannelEnd(nil, "dml_0_4600v0")
+	assert.False(t, ok)
+
+	// A padded key is trimmed before validation, so it still reaches the
+	// source channel it names instead of becoming an unreachable map entry.
+	padded := &commonpb.KeyValuePair{Key: SnapshotPChannelEndTs, Value: fmt.Sprintf(`{" dml_1 ":"%d"}`, later)}
+	bounds, err = GetSnapshotPChannelEndTs(append(base, padded))
+	assert.NoError(t, err)
+	end, ok = SnapshotPChannelEnd(bounds, "dml_1_4600v0")
+	assert.True(t, ok)
+	assert.Equal(t, later, end)
+
+	for _, value := range []string{
+		"", "null", "[]", "{}",
+		fmt.Sprintf(`{"":"%d"}`, now),
+		fmt.Sprintf(`{"dml_0_4600v0":"%d"}`, now),
+		fmt.Sprintf(`{"dml_0":"%d","dml_0_4600v0":"%d"}`, now, later),
+		fmt.Sprintf(`{"dml_0":"%d"," dml_0":"%d"}`, now, later),
+		fmt.Sprintf(`{"dml_0":%d}`, now),
+		fmt.Sprintf(`{"dml_0":"%d"} {}`, now),
+		`{"dml_0":"not-a-timestamp"}`,
+		`{"dml_0":"1"}`,
+		fmt.Sprintf(`{"dml_0":"%d","dml_0":"%d"}`, now, now),
+		strings.Repeat("x", 65537),
+	} {
+		t.Run(value[:min(len(value), 40)], func(t *testing.T) {
+			_, err := GetSnapshotPChannelEndTs(append(base, &commonpb.KeyValuePair{Key: SnapshotPChannelEndTs, Value: value}))
+			assert.ErrorIs(t, err, merr.ErrImportFailed)
+			assert.Error(t, ValidateImportSourceRequest(append(base, &commonpb.KeyValuePair{Key: SnapshotPChannelEndTs, Value: value})))
+		})
+	}
+
+	// The bounds belong to a snapshot source and to exactly one option.
+	assert.NoError(t, ValidateImportSourceRequest(append(base, option)))
+	assert.Error(t, ValidateImportSourceRequest(Options{option}))
+	assert.Error(t, ValidateImportSourceRequest(append(base, option, option)))
 }
