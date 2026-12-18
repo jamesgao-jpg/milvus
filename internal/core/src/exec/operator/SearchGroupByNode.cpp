@@ -87,7 +87,39 @@ PhySearchGroupByNode::GetOutput() {
                    "Struct element offsets not available");
     }
 
-    if (search_result.vector_iterators_.has_value()) {
+    if (search_info_.strict_group_backfill_.has_value()) {
+        const auto per_group_topk =
+            search_info_.strict_group_backfill_->per_group_topk_;
+        if (search_result.unity_topK_ == 0) {
+            search_result.ClearVectorSearchProvider();
+            search_result.composite_group_by_values_.emplace();
+            search_result.topk_per_nq_prefix_sum_.assign(
+                static_cast<size_t>(search_result.total_nq_) + 1, 0);
+            search_result.group_size_ = per_group_topk;
+        } else {
+            std::vector<CompositeGroupKey> composite_group_by_values;
+            milvus::exec::ExecuteStrictGroupBackfill(
+                op_context,
+                search_info_,
+                *segment_,
+                &search_result,
+                composite_group_by_values,
+                search_result.seg_offsets_,
+                search_result.distances_,
+                search_result.topk_per_nq_prefix_sum_,
+                query_context_->get_read_snapshot().get());
+            search_result.composite_group_by_values_ =
+                std::move(composite_group_by_values);
+            search_result.group_size_ = per_group_topk;
+            AssertInfo(
+                search_result.seg_offsets_.size() ==
+                    search_result.composite_group_by_values_.value().size(),
+                "Wrong state! search_result composite_group_by_values_ "
+                "size:{} is not equal to search_result.seg_offsets.size:{}",
+                search_result.composite_group_by_values_.value().size(),
+                search_result.seg_offsets_.size());
+        }
+    } else if (search_result.vector_iterators_.has_value()) {
         AssertInfo(search_result.vector_iterators_.value().size() ==
                        search_result.total_nq_,
                    "Vector Iterators' count must be equal to total_nq_, Check "

@@ -62,10 +62,16 @@ SearchOnSealedIndex(const Schema& schema,
                     PkAccessor pk_accessor) {
     const auto* schema_ptr = &schema;
     const auto* entry_ptr = &entry;
-    auto register_vector_search_provider = [&] {
-        if (!search_result.allow_filtered_vector_search_ ||
-            !CanUseStrictGroupSearch(search_info, num_queries) ||
-            !search_result.vector_iterators_.has_value()) {
+    auto register_vector_search_provider = [&](bool backfill_mode = false) {
+        if (!search_result.allow_filtered_vector_search_) {
+            return;
+        }
+        if (backfill_mode) {
+            if (!CanUseStrictGroupBackfill(search_info, num_queries)) {
+                return;
+            }
+        } else if (!CanUseStrictGroupSearch(search_info, num_queries) ||
+                   !search_result.vector_iterators_.has_value()) {
             return;
         }
         search_result.SetVectorSearchProvider(
@@ -116,6 +122,17 @@ SearchOnSealedIndex(const Schema& schema,
                "field index: {}, search info: {}",
                entry.metric_type_,
                search_info.metric_type_);
+
+    if (search_info.strict_group_backfill_.has_value()) {
+        search_result.element_level_ =
+            search_info.struct_element_offsets_ != nullptr;
+        search_result.total_nq_ = num_queries;
+        search_result.unity_topK_ = topK;
+        if (field.get_data_type() != DataType::VECTOR_ARRAY) {
+            register_vector_search_provider(/*backfill_mode=*/true);
+        }
+        return;
+    }
 
     knowhere::DataSetPtr dataset;
     if (query_offsets == nullptr) {
@@ -200,10 +217,16 @@ SearchOnSealedColumn(const Schema& schema,
                      SearchResult& result,
                      PkAccessor pk_accessor) {
     const auto* schema_ptr = &schema;
-    auto register_vector_search_provider = [&] {
-        if (!result.allow_filtered_vector_search_ ||
-            !CanUseStrictGroupSearch(search_info, num_queries) ||
-            !result.vector_iterators_.has_value()) {
+    auto register_vector_search_provider = [&](bool backfill_mode = false) {
+        if (!result.allow_filtered_vector_search_) {
+            return;
+        }
+        if (backfill_mode) {
+            if (!CanUseStrictGroupBackfill(search_info, num_queries)) {
+                return;
+            }
+        } else if (!CanUseStrictGroupSearch(search_info, num_queries) ||
+                   !result.vector_iterators_.has_value()) {
             return;
         }
         result.SetVectorSearchProvider(
@@ -259,6 +282,17 @@ SearchOnSealedColumn(const Schema& schema,
                                                 query_offsets};
 
     CheckBruteForceSearchParam(field, search_info);
+
+    if (search_info.strict_group_backfill_.has_value()) {
+        result.element_level_ = data_type == DataType::VECTOR_ARRAY &&
+                                search_info.struct_element_offsets_ != nullptr;
+        result.total_nq_ = num_queries;
+        result.unity_topK_ = search_info.topk_;
+        if (data_type != DataType::VECTOR_ARRAY) {
+            register_vector_search_provider(/*backfill_mode=*/true);
+        }
+        return;
+    }
 
     const bool is_element_level_search =
         data_type == DataType::VECTOR_ARRAY &&

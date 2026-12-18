@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -45,10 +46,21 @@ import (
 
 type testLeaderSearchStream struct {
 	grpc.ClientStream
-	ctx    context.Context
-	send   func(*querypb.SearchStreamRequest)
-	chunks []*internalpb.SearchResults
-	err    error
+	ctx       context.Context
+	send      func(*querypb.SearchStreamRequest)
+	closeSend func()
+	chunks    []*internalpb.SearchResults
+	err       error
+	header    metadata.MD
+	trailer   metadata.MD
+}
+
+func (s *testLeaderSearchStream) Header() (metadata.MD, error) {
+	return s.header, nil
+}
+
+func (s *testLeaderSearchStream) Trailer() metadata.MD {
+	return s.trailer
 }
 
 func TestSearchReduceStreamPartialResultUsesBatch(t *testing.T) {
@@ -70,7 +82,12 @@ func (s *testLeaderSearchStream) Send(request *querypb.SearchStreamRequest) erro
 	return nil
 }
 
-func (s *testLeaderSearchStream) CloseSend() error { return nil }
+func (s *testLeaderSearchStream) CloseSend() error {
+	if s.closeSend != nil {
+		s.closeSend()
+	}
+	return nil
+}
 
 func (s *testLeaderSearchStream) Recv() (*internalpb.SearchResults, error) {
 	if err := s.ctx.Err(); err != nil {
@@ -752,5 +769,179 @@ func TestStreamSerialOverloadFailover(t *testing.T) {
 		collected := task.resultBuf.Collect()
 		require.Len(t, collected, 1)
 		require.Equal(t, []int64{9}, collected[0].GetIds().GetIntId().GetData())
+	})
+}
+
+func TestSearchStreamPullCreditsProxyToggle(t *testing.T) {
+	paramtable.Init()
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	})
+
+	t.Run("ordinary_search_pull_credits_enabled", func(t *testing.T) {
+		old := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue("true")
+		defer paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue(old)
+
+		qn, lb, mgr := mocks.NewMockQueryNodeClient(t), shardclient.NewMockLBPolicy(t), shardclient.NewMockShardClientManager(t)
+		var sent []*querypb.SearchStreamRequest
+		var closeSendCalls int
+		var sawPullMD []string
+		d1 := genSearchResultData(1, 2, []int64{1}, []float32{0.9})
+		d1.Topks = []int64{1}
+		d2 := genSearchResultData(1, 2, []int64{2}, []float32{0.8})
+		d2.Topks = []int64{1}
+		chunks := []*internalpb.SearchResults{
+			{Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 2, ResultData: d1},
+			{Status: merr.Success(), MetricType: "IP", NumQueries: 1, TopK: 2, ResultData: d2},
+		}
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			md, _ := metadata.FromOutgoingContext(rpcCtx)
+			sawPullMD = md.Get(searchreducestream.SearchStreamPullMetadataKey)
+			return &testLeaderSearchStream{
+				ctx: rpcCtx, chunks: chunks,
+				send:      func(req *querypb.SearchStreamRequest) { sent = append(sent, req) },
+				closeSend: func() { closeSendCalls++ },
+			}, nil
+		}).Once()
+		lb.EXPECT().UpdateCostMetrics(int64(1), mock.Anything).Once()
+
+		task := &SearchTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardClientMgr: mgr,
+			SearchRequest: &internalpb.SearchRequest{
+				Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 2,
+				SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+			},
+			request:           &milvuspb.SearchRequest{},
+			resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+			queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+		}
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			return w.Exec(ctx, 1, qn, "ch")
+		}).Once()
+		require.NoError(t, task.executeSearchStream(t.Context(), shardclient.CollectionWorkLoad{CollectionID: 7}, 1))
+
+		require.Equal(t, []string{"1"}, sawPullMD)
+		require.Zero(t, closeSendCalls, "pull-paced SearchStream must not call CloseSend on open")
+		require.Len(t, sent, 2, "expected opening message + 1 empty doorbell pull for Chunk 2")
+		require.NotNil(t, sent[0].GetRequest())
+		require.Nil(t, sent[1].GetRequest())
+		require.Zero(t, sent[1].GetChunkBytes())
+	})
+
+	t.Run("hybrid_search_stays_push_mode", func(t *testing.T) {
+		old := paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue("true")
+		defer paramtable.Get().ProxyCfg.EnableReduceStreamPullCredits.SwapTempValue(old)
+
+		qn, lb, mgr := mocks.NewMockQueryNodeClient(t), shardclient.NewMockLBPolicy(t), shardclient.NewMockShardClientManager(t)
+		var closeSendCalls int
+		var sawPullMD []string
+		qn.EXPECT().SearchStream(mock.Anything).RunAndReturn(func(rpcCtx context.Context, _ ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+			md, _ := metadata.FromOutgoingContext(rpcCtx)
+			sawPullMD = md.Get(searchreducestream.SearchStreamPullMetadataKey)
+			return &testLeaderSearchStream{
+				ctx: rpcCtx,
+				chunks: []*internalpb.SearchResults{{
+					Status: merr.Success(), IsAdvanced: true,
+					CostAggregation: &internalpb.CostAggregation{},
+					SubResults:      []*internalpb.SubSearchResults{{ReqIndex: 0, NumQueries: 1, TopK: 1}},
+				}},
+				closeSend: func() { closeSendCalls++ },
+			}, nil
+		}).Once()
+		lb.EXPECT().UpdateCostMetrics(int64(1), mock.Anything).Once()
+
+		task := &SearchTask{
+			ctx: t.Context(), schema: schema, lb: lb, shardClientMgr: mgr,
+			SearchRequest: &internalpb.SearchRequest{
+				Base: &commonpb.MsgBase{}, CollectionID: 7, Nq: 1, Topk: 1, IsAdvanced: true,
+			},
+			request:           &milvuspb.SearchRequest{},
+			resultBuf:         typeutil.NewConcurrentSet[*internalpb.SearchResults](),
+			queryChannelsNode: typeutil.NewConcurrentMap[string, int64](),
+		}
+		lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, w shardclient.CollectionWorkLoad) error {
+			return w.Exec(ctx, 1, qn, "ch")
+		}).Once()
+		require.NoError(t, task.executeSearchStream(t.Context(), shardclient.CollectionWorkLoad{CollectionID: 7}, 1))
+		require.Empty(t, sawPullMD)
+		require.Equal(t, 1, closeSendCalls)
+	})
+}
+
+func TestSortSearchResultDataIfNeeded(t *testing.T) {
+	t.Run("already_sorted_returns_same_pointer", func(t *testing.T) {
+		in := genSearchResultData(1, 3, []int64{10, 20, 30}, []float32{0.9, 0.8, 0.8})
+		in.Topks = []int64{3}
+		out, err := sortSearchResultDataIfNeeded(in)
+		require.NoError(t, err)
+		require.Same(t, in, out)
+	})
+
+	t.Run("reorders_cross_pull_inversions_with_nullable_group_fields", func(t *testing.T) {
+		// nq=2:
+		// q0 has scores [0.90, 0.80, 0.85, 0.80] with PKs [1, 4, 2, 3] -> sorted [1@0.90, 2@0.85, 3@0.80, 4@0.80]
+		// q1 has scores [0.70, 0.75] with PKs [20, 10] -> sorted [10@0.75, 20@0.70]
+		in := genSearchResultData(2, 4, []int64{1, 4, 2, 3, 20, 10}, []float32{0.90, 0.80, 0.85, 0.80, 0.70, 0.75})
+		in.Topks = []int64{4, 2}
+		in.FieldsData = []*schemapb.FieldData{
+			getFieldData("tag", 100, schemapb.DataType_Int64, []int64{100, 400, 200, 300, 2000, 1000}, 1),
+		}
+		in.GroupByFieldValue = getFieldData("g1", 101, schemapb.DataType_Int64, []int64{11, 44, 22, 33, 220, 110}, 1)
+		in.GroupByFieldValues = []*schemapb.FieldData{
+			getFieldData("g1", 101, schemapb.DataType_Int64, []int64{11, 44, 22, 33, 220, 110}, 1),
+			{
+				Type:      schemapb.DataType_VarChar,
+				FieldId:   102,
+				FieldName: "g_null",
+				ValidData: []bool{true, false, true, true, false, true},
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{
+						Data: []string{"a", "", "b", "c", "", "d"},
+					}},
+				}},
+			},
+		}
+
+		out, err := sortSearchResultDataIfNeeded(in)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 2, 3, 4, 10, 20}, out.GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.90, 0.85, 0.80, 0.80, 0.75, 0.70}, out.GetScores())
+		require.Equal(t, []int64{100, 200, 300, 400, 1000, 2000}, out.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, []int64{11, 22, 33, 44, 110, 220}, out.GetGroupByFieldValue().GetScalars().GetLongData().GetData())
+		require.Equal(t, []int64{11, 22, 33, 44, 110, 220}, out.GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
+		require.Equal(t, []bool{true, true, true, false, true, false}, out.GetGroupByFieldValues()[1].GetValidData())
+		require.Equal(t, []string{"a", "b", "c", "", "d", ""}, out.GetGroupByFieldValues()[1].GetScalars().GetStringData().GetData())
+	})
+
+	t.Run("consumeSearchResultStream_sorts_non_monotonic_grouped_chunks", func(t *testing.T) {
+		c1 := &internalpb.SearchResults{
+			Status: merr.Success(), MetricType: "COSINE", NumQueries: 1, TopK: 3,
+			ResultData: func() *schemapb.SearchResultData {
+				d := genSearchResultData(1, 3, []int64{1, 2}, []float32{0.90, 0.70})
+				d.Topks = []int64{2}
+				d.GroupByFieldValue = getFieldData("grp", 101, schemapb.DataType_Int64, []int64{10, 20}, 1)
+				return d
+			}(),
+		}
+		c2 := &internalpb.SearchResults{
+			Status: merr.Success(), MetricType: "COSINE", NumQueries: 1, TopK: 3,
+			ResultData: func() *schemapb.SearchResultData {
+				d := genSearchResultData(1, 3, []int64{3}, []float32{0.85})
+				d.Topks = []int64{1}
+				d.GroupByFieldValue = getFieldData("grp", 101, schemapb.DataType_Int64, []int64{30}, 1)
+				return d
+			}(),
+		}
+		req := &internalpb.SearchRequest{Nq: 1, Topk: 3, GroupByFieldId: 101, GroupSize: 1}
+		leader := &testLeaderSearchStream{ctx: t.Context(), chunks: []*internalpb.SearchResults{c1, c2}}
+		stream := searchreducestream.NewReduceStream(req, []searchreducestream.ReduceStream{
+			&grpcSearchStream{rpc: leader, cancel: func() {}},
+		}, schemapb.DataType_Int64, 1<<20, 1<<20)
+		res, err := consumeSearchResultStream(t.Context(), stream)
+		require.NoError(t, err)
+		require.Equal(t, []int64{1, 3, 2}, res.GetResultData().GetIds().GetIntId().GetData())
+		require.Equal(t, []float32{0.90, 0.85, 0.70}, res.GetResultData().GetScores())
+		require.Len(t, res.GetResultData().GetGroupByFieldValues(), 1)
+		require.Equal(t, []int64{10, 30, 20}, res.GetResultData().GetGroupByFieldValues()[0].GetScalars().GetLongData().GetData())
 	})
 }

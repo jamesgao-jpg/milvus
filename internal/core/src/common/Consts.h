@@ -26,6 +26,8 @@ inline constexpr char kStrictGroupStrategy[] = "strict_group_strategy";
 inline constexpr char kStrictGroupPhase1CandidateWeight[] =
     "strict_group_phase1_candidate_weight";
 inline constexpr char kStrictGroupSkipRefine[] = "strict_group_skip_refine";
+inline constexpr char kStrictGroupPhase1Only[] = "strict_group_phase1_only";
+inline constexpr char kStrictGroupBackfill[] = "strict_group_backfill";
 const int64_t INVALID_SEG_OFFSET = -1;
 const int64_t INVALID_ARRAY_INDEX = -1;
 const milvus::PkType INVALID_PK;  // of std::monostate if not set.

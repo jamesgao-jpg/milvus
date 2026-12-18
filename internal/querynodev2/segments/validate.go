@@ -59,6 +59,12 @@ func validateOnHistorical(ctx context.Context, manager *Manager, collectionID in
 	return validate(ctx, manager, collectionID, partitionIDs, segmentIDs, WithType(SegmentTypeSealed))
 }
 
+// PinHistoricalSegments validates and pins sealed segments for lazy streaming
+// execution. Callers must unpin all returned segments via manager.Segment.Unpin.
+func PinHistoricalSegments(ctx context.Context, manager *Manager, collectionID int64, partitionIDs []int64, segmentIDs []int64) ([]Segment, error) {
+	return validateOnHistorical(ctx, manager, collectionID, partitionIDs, segmentIDs)
+}
+
 func validateOnStream(ctx context.Context, manager *Manager, collectionID int64, partitionIDs []int64, segmentIDs []int64) ([]Segment, error) {
 	return validate(ctx, manager, collectionID, partitionIDs, segmentIDs, WithType(SegmentTypeGrowing))
 }

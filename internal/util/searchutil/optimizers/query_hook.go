@@ -69,6 +69,14 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if queryInfo == nil {
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
+		var preservedBackfill json.RawMessage
+		if useQueryHook || useKnowhereDefaults {
+			var err error
+			preservedBackfill, err = stripStrictGroupBackfillParam(queryInfo)
+			if err != nil {
+				return nil, err
+			}
+		}
 		var params map[string]any
 		if useQueryHook {
 			// use shardNum * segments num in shard to estimate total segment number
@@ -137,7 +145,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
 
-		changed, err := applyStrictGroupSettings(ctx, queryInfo)
+		changed, err := applyStrictGroupSettingsWithBackfill(ctx, queryInfo, preservedBackfill)
 		if err != nil {
 			return nil, err
 		}
@@ -177,10 +185,39 @@ func ShouldUseTwoStageSearch(req *querypb.SearchRequest, effectiveSegmentNum int
 	return req.GetReq().GetSearchType() == internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER
 }
 
+// stripStrictGroupBackfillParam temporarily removes Milvus-only
+// strict_group_backfill before queryHook or Knowhere default merging so
+// external hooks never reject or clobber it.
+func stripStrictGroupBackfillParam(info *planpb.QueryInfo) (json.RawMessage, error) {
+	raw := info.GetSearchParams()
+	if raw == "" {
+		return nil, nil
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &params); err != nil {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid search params: %s", err)
+	}
+	backfill, ok := params[common.StrictGroupBackfillKey]
+	if !ok {
+		return nil, nil
+	}
+	delete(params, common.StrictGroupBackfillKey)
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	info.SearchParams = string(encoded)
+	return backfill, nil
+}
+
 // applyStrictGroupSettings runs after the hook, including when it is disabled.
 // Server settings override caller/hook values; unrelated JSON values retain
 // their exact numeric/string types. The serialized plan freezes this snapshot.
 func applyStrictGroupSettings(ctx context.Context, info *planpb.QueryInfo) (bool, error) {
+	return applyStrictGroupSettingsWithBackfill(ctx, info, nil)
+}
+
+func applyStrictGroupSettingsWithBackfill(ctx context.Context, info *planpb.QueryInfo, preservedBackfill json.RawMessage) (bool, error) {
 	raw := info.GetSearchParams()
 	if raw == "" {
 		raw = "{}"
@@ -195,9 +232,14 @@ func applyStrictGroupSettings(ctx context.Context, info *planpb.QueryInfo) (bool
 	_, hadStrategy := params[common.StrictGroupStrategyKey]
 	_, hadPhase1 := params[common.StrictGroupPhase1CandidateWeightKey]
 	_, hadSkipRefine := params[common.StrictGroupSkipRefineKey]
+	_, hadPhase1Only := params[common.StrictGroupPhase1OnlyKey]
 	delete(params, common.StrictGroupStrategyKey)
 	delete(params, common.StrictGroupPhase1CandidateWeightKey)
 	delete(params, common.StrictGroupSkipRefineKey)
+	delete(params, common.StrictGroupPhase1OnlyKey)
+	if len(preservedBackfill) > 0 {
+		params[common.StrictGroupBackfillKey] = preservedBackfill
+	}
 	eligible := info.GetStrictGroupSize() && info.GetGroupSize() > 1 && (info.GetGroupByFieldId() > 0 || len(info.GetGroupByFieldIds()) > 0)
 	if eligible {
 		cfg := &paramtable.Get().QueryNodeCfg
@@ -224,7 +266,7 @@ func applyStrictGroupSettings(ctx context.Context, info *planpb.QueryInfo) (bool
 			mlog.Int64("phase1_candidate_weight", phase1),
 			mlog.Bool("skip_refine", skipRefine))
 	}
-	if !eligible && !hadStrategy && !hadPhase1 && !hadSkipRefine {
+	if !eligible && !hadStrategy && !hadPhase1 && !hadSkipRefine && !hadPhase1Only && len(preservedBackfill) == 0 {
 		return false, nil
 	}
 	encoded, err := json.Marshal(params)

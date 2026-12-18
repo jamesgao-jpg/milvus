@@ -56,6 +56,15 @@ func (r *SearchResult) ValidCount() int64 {
 	return int64(C.GetSearchResultValidCount(r.cSearchResult))
 }
 
+// StrictGroupPhase1Truncated reports whether strict_group_phase1_only hit the
+// phase-one candidate limit before reaching topK local groups on this segment.
+func (r *SearchResult) StrictGroupPhase1Truncated() bool {
+	if r == nil || r.cSearchResult == nil {
+		return false
+	}
+	return bool(C.GetSearchResultStrictGroupPhase1Truncated(r.cSearchResult))
+}
+
 type RetrieveResult struct {
 	cRetrieveResult *C.CRetrieveResult
 }
