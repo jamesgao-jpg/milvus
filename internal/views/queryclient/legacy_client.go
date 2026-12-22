@@ -222,7 +222,17 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
+	proxyDiag := reduce.ProxyResourceDiagFromContext(ctx)
+	if proxyDiag != nil {
+		proxyDiag.AddEvent(reduce.DiagEvent{Kind: "proxy_batch_reduce_start"})
+	}
 	results, err := collector.Reduce(ctx, req.Req, shardPlans)
+	if proxyDiag != nil {
+		proxyDiag.AddEvent(reduce.DiagEvent{Kind: "proxy_batch_reduce_end"})
+		for _, plan := range shardPlans {
+			proxyDiag.SetBufferSourceBytes("batch_collector:"+plan.ShardID.String(), 0)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -329,6 +339,17 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 			finalStreams[index], err = searchreducestream.NewHybridGroupReduceStream(request, children, chunkBytes)
 		} else {
 			finalStreams[index], err = searchreducestream.NewReduceStream(request, children, chunkBytes)
+		}
+		if err == nil {
+			if proxyDiag := reduce.ProxyResourceDiagFromContext(ctx); proxyDiag != nil {
+				if ord, ok := finalStreams[index].(*searchreducestream.OrderedReduceStream); ok {
+					ord.WithDiagObserver(&searchreducestream.OrderedReduceDiagObserver{
+						OnBufferBytes: func(totalBytes int64) {
+							proxyDiag.SetBufferSourceBytes("proxy_final_reduce_stream", totalBytes)
+						},
+					})
+				}
+			}
 		}
 		if err != nil {
 			for _, streams := range vchannelStreams {

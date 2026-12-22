@@ -51,15 +51,52 @@ type SearchSegmentIterator struct {
 	closeOnce sync.Once
 }
 
+// SearchSegmentIteratorDiagStats holds native memory and pin snapshot for one SearchSegmentIterator.
+type SearchSegmentIteratorDiagStats struct {
+	IterWorkspaceBytes int64
+	GroupMapBytes      int64
+	FilterAndMetaBytes int64
+	CandidatesExamined int64
+	RefineExamined     int64
+	IOCount            int64
+	IndexIdentity      uint64
+	IndexIsCachedSlot  bool
+	IndexUsedPinCells  bool
+	IteratorAlive      bool
+	IndexReaderAlive   bool
+	QueryStateReleased bool
+}
+
+func fromCDiagStats(cStats C.CSearchSegmentIteratorDiagStats) SearchSegmentIteratorDiagStats {
+	return SearchSegmentIteratorDiagStats{
+		IterWorkspaceBytes: int64(cStats.iter_workspace_bytes),
+		GroupMapBytes:      int64(cStats.group_map_bytes),
+		FilterAndMetaBytes: int64(cStats.filter_and_meta_bytes),
+		CandidatesExamined: int64(cStats.candidates_examined),
+		RefineExamined:     int64(cStats.refine_examined),
+		IOCount:            int64(cStats.io_count),
+		IndexIdentity:      uint64(cStats.index_identity),
+		IndexIsCachedSlot:  bool(cStats.index_is_cached_slot),
+		IndexUsedPinCells:  bool(cStats.index_used_pin_cells),
+		IteratorAlive:      bool(cStats.iterator_alive),
+		IndexReaderAlive:   bool(cStats.index_reader_alive),
+		QueryStateReleased: bool(cStats.query_state_released),
+	}
+}
+
 // SearchSegmentIteratorChunk is one decoded pull from a SearchSegmentIterator.
 type SearchSegmentIteratorChunk struct {
 	ResultData         *schemapb.SearchResultData
 	ScannedRemoteBytes int64
 	ScannedTotalBytes  int64
 	PulledCount        int64
+	AcceptedCount      int64
+	ProtoBytes         int64
 	TotalDataCnt       int64
 	UsedInterimIndex   bool
 	IsFirstChunk       bool
+	EOF                bool
+	Diag               SearchSegmentIteratorDiagStats
 }
 
 // OpenSearchSegmentIterator opens a sealed plain ANN search iterator backed by
@@ -164,7 +201,10 @@ func (it *SearchSegmentIterator) Next(ctx context.Context, minQueryIndex int64) 
 	defer C.DeleteSearchSegmentIteratorChunk(cChunk)
 
 	if bool(cChunk.eof) {
-		return nil, io.EOF
+		return &SearchSegmentIteratorChunk{
+			EOF:  true,
+			Diag: fromCDiagStats(cChunk.diag),
+		}, io.EOF
 	}
 
 	data := &schemapb.SearchResultData{}
@@ -179,10 +219,24 @@ func (it *SearchSegmentIterator) Next(ctx context.Context, minQueryIndex int64) 
 		ScannedRemoteBytes: int64(cChunk.scanned_remote_bytes),
 		ScannedTotalBytes:  int64(cChunk.scanned_total_bytes),
 		PulledCount:        int64(cChunk.pulled_count),
+		AcceptedCount:      int64(cChunk.accepted_count),
+		ProtoBytes:         int64(cChunk.proto.proto_size),
 		TotalDataCnt:       int64(cChunk.total_data_cnt),
 		UsedInterimIndex:   bool(cChunk.used_interim_index),
 		IsFirstChunk:       bool(cChunk.is_first_chunk),
+		Diag:               fromCDiagStats(cChunk.diag),
 	}, nil
+}
+
+// GetDiagStats captures the native iterator's current memory and pin snapshot.
+// Must not run concurrently with Next or Close.
+func (it *SearchSegmentIterator) GetDiagStats() SearchSegmentIteratorDiagStats {
+	if it == nil || it.ptr == nil {
+		return SearchSegmentIteratorDiagStats{}
+	}
+	var cStats C.CSearchSegmentIteratorDiagStats
+	C.GetSearchSegmentIteratorDiagStats(it.ptr, &cStats)
+	return fromCDiagStats(cStats)
 }
 
 // Close releases the native C++ SearchSegmentIterator. Caller must ensure no

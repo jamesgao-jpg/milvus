@@ -332,12 +332,24 @@ type querySkipper interface {
 	SkipToQuery(queryIndex int64)
 }
 
+// OrderedReduceDiagObserver receives opt-in per-child merge and buffer events.
+type OrderedReduceDiagObserver struct {
+	OnRecvStart     func(childIndex int, isPrefill bool)
+	OnChildEOF      func(childIndex int)
+	OnUnitMerged    func(childIndex int)
+	OnChildDiscard  func(childIndex int, childBufHits int64, prefetchedHits int64)
+	OnBufferBytes   func(totalBytes int64)
+}
+
 // OrderedReduceStream merges ANN Search child Chunks by score, with optional group limits.
 type OrderedReduceStream struct {
 	recvMu        sync.Mutex                                      // Serializes Recv and cleanup after cancellation.
 	childStreams  *reduce.ChildStreams[*internalpb.SearchResults] // Receives and closes child streams.
 	childBuffers  []orderedChildBuffer                            // Holds each child's current Chunk and Unit cursor.
-	querySkippers []querySkipper                                  // Optional local children notified when advancing past a satisfied query.
+	childBufBytes []int64                                         // Approximate retained protobuf bytes per active child Chunk.
+	prefBufBytes  []int64                                         // Approximate retained protobuf bytes per prefetched Chunk.
+	diagObs       *OrderedReduceDiagObserver
+	querySkippers []querySkipper // Optional local children notified when advancing past a satisfied query.
 
 	nq                        int64                     // Number of query vectors in the request.
 	topK                      int64                     // Requested candidate window, or group count for Search Group By.
@@ -457,6 +469,57 @@ func (s *OrderedReduceStream) WithPrefill(enabled bool) *OrderedReduceStream {
 	return s
 }
 
+// WithDiagObserver attaches opt-in resource-lifecycle observation callbacks.
+func (s *OrderedReduceStream) WithDiagObserver(obs *OrderedReduceDiagObserver) *OrderedReduceStream {
+	if obs == nil {
+		return s
+	}
+	s.diagObs = obs
+	s.childBufBytes = make([]int64, len(s.childBuffers))
+	s.prefBufBytes = make([]int64, len(s.childBuffers))
+	s.childStreams.SetObserver(&reduce.ChildStreamsObserver[*internalpb.SearchResults]{
+		OnRecvStart: obs.OnRecvStart,
+		OnChildEOF:  obs.OnChildEOF,
+		OnPrefetched: func(childIndex int, chunk *internalpb.SearchResults) {
+			if chunk != nil {
+				s.prefBufBytes[childIndex] = int64(proto.Size(chunk))
+				s.reportBufferBytes(0)
+			}
+		},
+		OnPrefetchConsumed: func(childIndex int) {
+			s.prefBufBytes[childIndex] = 0
+			s.reportBufferBytes(0)
+		},
+		OnPrefetchDiscard: func(childIndex int, chunk *internalpb.SearchResults) {
+			var hits int64
+			if chunk != nil && chunk.GetResultData() != nil {
+				hits = int64(len(chunk.GetResultData().GetScores()))
+			}
+			s.prefBufBytes[childIndex] = 0
+			if obs.OnChildDiscard != nil && hits > 0 {
+				obs.OnChildDiscard(childIndex, 0, hits)
+			}
+		},
+	})
+	return s
+}
+
+func (s *OrderedReduceStream) reportBufferBytes(outputBufBytes int64) {
+	if s.diagObs == nil || s.diagObs.OnBufferBytes == nil {
+		return
+	}
+	var total int64 = outputBufBytes
+	for _, b := range s.childBufBytes {
+		total += b
+	}
+	for _, b := range s.prefBufBytes {
+		total += b
+	}
+	// Estimate map memory (seenPKs ~48 B/entry, groups ~96 B/group).
+	total += int64(len(s.seenPKs))*48 + s.groupCount*96
+	s.diagObs.OnBufferBytes(total)
+}
+
 // Recv returns the next ordered Search Chunk.
 func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 	s.recvMu.Lock()
@@ -482,6 +545,9 @@ func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 			return nil, s.fail(err)
 		}
 		s.merge(outputBuffer, oneReduceResult)
+		if s.diagObs != nil {
+			s.reportBufferBytes(int64(outputBuffer.byteSize))
+		}
 		if chunkReady {
 			break
 		}
@@ -512,6 +578,9 @@ func (s *OrderedReduceStream) Recv() (*internalpb.SearchResults, error) {
 		return nil, s.fail(err)
 	}
 	s.attachMetadata(chunk)
+	if s.diagObs != nil {
+		s.reportBufferBytes(0)
+	}
 	return chunk, nil
 }
 
@@ -630,6 +699,10 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 				s.childBuffers[childIndex].groupKey = reduce.MakeCompositeKeyExtractor(iters)
 			}
 			s.acceptMetadata(chunk, data)
+			if s.diagObs != nil {
+				s.childBufBytes[childIndex] = int64(proto.Size(chunk))
+				s.reportBufferBytes(0)
+			}
 			return nil
 		},
 		shouldPrefill,
@@ -639,11 +712,16 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 	}
 
 	readyBuffers := make([]*orderedChildBuffer, 0, len(s.childBuffers))
+	readyIndices := make([]int, 0, len(s.childBuffers))
 	for i := range s.childBuffers {
 		if s.childBuffers[i].hasUnit() {
 			readyBuffers = append(readyBuffers, &s.childBuffers[i])
+			readyIndices = append(readyIndices, i)
+		} else if s.diagObs != nil && s.childBufBytes[i] != 0 {
+			s.childBufBytes[i] = 0
 		}
 	}
+	_ = readyIndices
 	return readyBuffers, nil
 }
 
@@ -831,6 +909,17 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 		}
 
 		oneReduceResult := s.pop(readyBuffers[winner])
+		if s.diagObs != nil && s.diagObs.OnUnitMerged != nil {
+			for ci := range s.childBuffers {
+				if &s.childBuffers[ci] == readyBuffers[winner] {
+					s.diagObs.OnUnitMerged(ci)
+					if !s.childBuffers[ci].hasUnit() {
+						s.childBufBytes[ci] = 0
+					}
+					break
+				}
+			}
+		}
 		oneReduceResult.byteSize = unitBytes
 		if s.seenPKs != nil {
 			s.seenPKs[key] = struct{}{}
@@ -1065,16 +1154,28 @@ func (s *OrderedReduceStream) closeChildren() error {
 		return s.closeErr
 	}
 	s.closed = true
+	if s.diagObs != nil && s.diagObs.OnChildDiscard != nil {
+		for i := range s.childBuffers {
+			if rem := int64(len(s.childBuffers[i].units) - s.childBuffers[i].cursor); rem > 0 {
+				s.diagObs.OnChildDiscard(i, rem, 0)
+			}
+		}
+	}
 	s.closeErr = s.childStreams.Close()
 	for i := range s.childBuffers {
 		s.childBuffers[i] = orderedChildBuffer{}
 	}
+	clear(s.childBufBytes)
+	clear(s.prefBufBytes)
 	s.metadata = nil
 	s.pendingScannedRemoteBytes = 0
 	s.pendingScannedTotalBytes = 0
 	s.pendingFeatureBits = 0
 	s.seenPKs = nil
 	s.groups = nil
+	if s.diagObs != nil {
+		s.reportBufferBytes(0)
+	}
 	return s.closeErr
 }
 

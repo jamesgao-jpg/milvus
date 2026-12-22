@@ -482,6 +482,28 @@ struct CompositeGroupByMap {
         }
         return true;
     }
+
+    size_t
+    MemoryUsageBytes() const noexcept {
+        size_t bytes = sizeof(*this);
+        bytes += group_map_.bucket_count() * sizeof(void*);
+        bytes += group_map_.size() *
+                 (sizeof(std::pair<const CompositeGroupKey, int>) +
+                  2 * sizeof(void*));
+        for (const auto& [k, _] : group_map_) {
+            if (k.values_.size() > 4) {
+                bytes += k.values_.capacity() * sizeof(GroupByValueType);
+            }
+            for (const auto& v : k.values_) {
+                if (v.has_value()) {
+                    if (const auto* s = std::get_if<std::string>(&v.value())) {
+                        bytes += s->capacity();
+                    }
+                }
+            }
+        }
+        return bytes;
+    }
 };
 
 // Multi-field DataGetter that reads multiple fields and builds CompositeGroupKey

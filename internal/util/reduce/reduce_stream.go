@@ -41,6 +41,15 @@ type childRecvCompletion[T any] struct {
 	err        error
 }
 
+// ChildStreamsObserver receives opt-in diagnostic callbacks when non-nil.
+type ChildStreamsObserver[T any] struct {
+	OnRecvStart        func(childIndex int, isPrefill bool)
+	OnPrefetched       func(childIndex int, chunk T)
+	OnPrefetchConsumed func(childIndex int)
+	OnPrefetchDiscard  func(childIndex int, chunk T)
+	OnChildEOF         func(childIndex int)
+}
+
 // ChildStreams manages one pending Recv per child stream. Its methods must be
 // called serially by the owning ReduceStream, except Cancel, which may run
 // concurrently to wake a pending receive wait.
@@ -54,9 +63,14 @@ type ChildStreams[T any] struct {
 	done        chan struct{}               // Signals cancellation to waiting receive calls.
 	cancelOnce  sync.Once                   // Ensures the cancellation signal is closed once.
 	pending     sync.WaitGroup              // Tracks in-flight child Recv calls during shutdown.
+	observer    *ChildStreamsObserver[T]
 
 	closed   bool  // Whether Close has closed the child streams.
 	closeErr error // Combined result of closing the child streams.
+}
+
+func (s *ChildStreams[T]) SetObserver(obs *ChildStreamsObserver[T]) {
+	s.observer = obs
 }
 
 // NewChildStreams creates the shared child receive state for one ReduceStream.
@@ -76,7 +90,10 @@ func NewChildStreams[T any, S ReduceStream[T]](streams []S) *ChildStreams[T] {
 	}
 }
 
-func (s *ChildStreams[T]) startRecv(i int) {
+func (s *ChildStreams[T]) startRecv(i int, isPrefill bool) {
+	if s.observer != nil && s.observer.OnRecvStart != nil {
+		s.observer.OnRecvStart(i, isPrefill)
+	}
 	s.receiving[i] = true
 	s.pending.Add(1)
 	go func(childIndex int, childStream ReduceStream[T]) {
@@ -96,6 +113,9 @@ func (s *ChildStreams[T]) applyCompletion(
 ) error {
 	if errors.Is(received.err, io.EOF) {
 		s.drained[received.childIndex] = true
+		if s.observer != nil && s.observer.OnChildEOF != nil {
+			s.observer.OnChildEOF(received.childIndex)
+		}
 		return nil
 	}
 	if received.err != nil {
@@ -139,6 +159,9 @@ func (s *ChildStreams[T]) ReceiveUntilReadyWithPrefill(
 				prefetched := s.prefetched[i]
 				s.prefetched[i] = childRecvCompletion[T]{}
 				s.prefilled[i] = false
+				if s.observer != nil && s.observer.OnPrefetchConsumed != nil {
+					s.observer.OnPrefetchConsumed(i)
+				}
 				if err := s.applyCompletion(prefetched, acceptChunk); err != nil {
 					return err
 				}
@@ -150,7 +173,7 @@ func (s *ChildStreams[T]) ReceiveUntilReadyWithPrefill(
 			if s.receiving[i] {
 				continue
 			}
-			s.startRecv(i)
+			s.startRecv(i, false)
 		}
 
 		if progressed {
@@ -166,7 +189,7 @@ func (s *ChildStreams[T]) ReceiveUntilReadyWithPrefill(
 					continue
 				}
 				if shouldPrefill(j) {
-					s.startRecv(j)
+					s.startRecv(j, true)
 				}
 			}
 		}
@@ -181,6 +204,9 @@ func (s *ChildStreams[T]) ReceiveUntilReadyWithPrefill(
 		if !s.drained[received.childIndex] && hasUnit(received.childIndex) {
 			s.prefetched[received.childIndex] = received
 			s.prefilled[received.childIndex] = true
+			if s.observer != nil && s.observer.OnPrefetched != nil && received.err == nil {
+				s.observer.OnPrefetched(received.childIndex, received.chunk)
+			}
 			continue
 		}
 		if err := s.applyCompletion(received, acceptChunk); err != nil {
@@ -278,8 +304,18 @@ func (s *ChildStreams[T]) Close() error {
 	}
 	s.pending.Wait()
 	// A completion can retain a Chunk that was never accepted after an error.
+	if s.observer != nil && s.observer.OnPrefetchDiscard != nil {
+		for i := range s.prefilled {
+			if s.prefilled[i] && s.prefetched[i].err == nil {
+				s.observer.OnPrefetchDiscard(i, s.prefetched[i].chunk)
+			}
+		}
+	}
 	for len(s.completions) > 0 {
-		<-s.completions
+		c := <-s.completions
+		if s.observer != nil && s.observer.OnPrefetchDiscard != nil && c.err == nil {
+			s.observer.OnPrefetchDiscard(c.childIndex, c.chunk)
+		}
 	}
 	clear(s.receiving)
 	clear(s.prefilled)

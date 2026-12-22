@@ -4318,6 +4318,10 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
                                    output,
                                    pk_accessor);
         if (output.vector_iterators_.has_value()) {
+            const auto pin_info = reader->PinInfo();
+            output.diag_index_identity_ = pin_info.index_identity;
+            output.diag_index_is_cached_slot_ = pin_info.is_cached_slot;
+            output.diag_index_used_pin_cells_ = pin_info.used_pin_cells;
             output.resource_pins_.emplace_back(std::move(index_reader));
         }
         output.used_interim_index_ = true;
@@ -4347,6 +4351,10 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
                                    output,
                                    pk_accessor);
         if (output.vector_iterators_.has_value()) {
+            const auto pin_info = reader->PinInfo();
+            output.diag_index_identity_ = pin_info.index_identity;
+            output.diag_index_is_cached_slot_ = pin_info.is_cached_slot;
+            output.diag_index_used_pin_cells_ = pin_info.used_pin_cells;
             output.resource_pins_.emplace_back(std::move(index_reader));
         }
         milvus::tracer::AddEvent("finish_searching_vector_index");

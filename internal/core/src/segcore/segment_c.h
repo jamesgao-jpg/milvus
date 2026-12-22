@@ -218,6 +218,29 @@ DeleteSearchResult(CSearchResult search_result);
 int64_t
 GetSearchResultValidCount(CSearchResult search_result);
 
+typedef struct CSearchResultDiagStats {
+    int64_t result_bytes;
+    int64_t filter_bitset_bytes;
+    int64_t retained_iter_bytes;
+    int64_t retained_iter_count;
+    int64_t retained_resource_pins;
+    uint64_t index_identity;
+    bool index_is_cached_slot;
+    bool index_used_pin_cells;
+    bool read_lease_held;
+    bool read_snapshot_held;
+    int64_t hits_produced;
+    int64_t groupby_pulled_count;
+    int64_t groupby_peak_map_bytes;
+    int64_t candidates_examined;
+    int64_t refine_examined;
+    int64_t io_count;
+} CSearchResultDiagStats;
+
+void
+GetSearchResultDiagStats(CSearchResult search_result,
+                         CSearchResultDiagStats* out);
+
 /**
  * @brief Execute search on a segment
  *

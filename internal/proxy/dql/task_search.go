@@ -178,6 +178,8 @@ type SearchTask struct {
 
 	chMgr           channelmgr.ChannelsMgr
 	streamOverrides reduce.SearchStreamOverrides
+	diagCfg         reduce.ResourceDiagConfig
+	activeProxyDiag *reduce.ProxyResourceDiag
 }
 
 // NewSearchTask constructs a search task. Only request-specific inputs are
@@ -1503,6 +1505,9 @@ func (t *SearchTask) tryGeneratePlan(
 	if !t.GetIsAdvanced() && !searchInfo.streamOverrides.Empty() {
 		t.streamOverrides = searchInfo.streamOverrides
 	}
+	if !t.GetIsAdvanced() && searchInfo.diagCfg.Enabled() {
+		t.diagCfg = searchInfo.diagCfg
+	}
 	collectSearchInfoFeatures(searchInfo.isIterator, searchInfo.isRangeSearch,
 		searchInfo.planInfo.GetGroupByFieldId(), searchInfo.planInfo.GetSearchIteratorV2Info() != nil,
 		searchInfo.iterativeFilter, t.featureSink())
@@ -1712,7 +1717,26 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	var lastErr error
 	var retryErrors []error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		result, err := legacy.Search(ctx, &queryclient.LegacySearchRequest{
+		attemptCtx := ctx
+		var proxyDiag *reduce.ProxyResourceDiag
+		if t.diagCfg.Enabled() {
+			cfg := t.diagCfg
+			cfg.Attempt = attempt
+			modeLabel := reduce.SearchStreamModeBatch
+			if enableReduceStream {
+				modeLabel = streamOverrides.Mode
+				if modeLabel == "" {
+					modeLabel = "stream_default"
+				}
+			}
+			proxyDiag = reduce.NewProxyResourceDiag(cfg, t.GetBase().GetMsgID(), searchRequest.GetTopk(), searchRequest.GetNq(), modeLabel)
+			proxyDiag.BatchSize = streamOverrides.BatchSize
+			proxyDiag.Prefill = streamOverrides.Prefill
+			attemptCtx = reduce.WithResourceDiagConfig(attemptCtx, cfg)
+			attemptCtx = reduce.WithProxyResourceDiag(attemptCtx, proxyDiag)
+			proxyDiag.AddEvent(reduce.DiagEvent{Kind: "proxy_start", Note: modeLabel})
+		}
+		result, err := legacy.Search(attemptCtx, &queryclient.LegacySearchRequest{
 			Req:                    searchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
 			AllowStreaming:         enableReduceStream,
@@ -1722,6 +1746,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			RetryErrors:            retryErrors,
 		})
 		if err != nil {
+			if proxyDiag != nil {
+				proxyDiag.SetOutcome("open_err:" + err.Error())
+				proxyDiag.Flush(attemptCtx)
+			}
 			if enableReduceStream && ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -1732,6 +1760,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			return QueryViewLoadError(ctx, t.node, t.GetCollectionID(), t.GetPartitionIDs(), err)
 		}
 		if result == nil {
+			if proxyDiag != nil {
+				proxyDiag.SetOutcome("nil_result")
+				proxyDiag.Flush(attemptCtx)
+			}
 			return merr.WrapErrServiceInternalMsg("QueryView Search returned a nil result")
 		}
 		if result.Stream == nil && result.SubStreams == nil {
@@ -1739,6 +1771,10 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 				t.resultBuf.Insert(searchResult)
 			}
 			t.queryViewPlans = append([]queryclient.ShardPlan{}, result.Plans...)
+			if proxyDiag != nil {
+				proxyDiag.SetOutcome("ok")
+				proxyDiag.Flush(attemptCtx)
+			}
 			return nil
 		}
 
@@ -1769,8 +1805,21 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 			reducedSubResults, reducedSubScoreInfos, recvErr = t.consumeHybridResultStreams(result.SubStreams, collectMetadata)
 		} else {
 			scoreInfo := newSearchScoreInfo(metricType, chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()))
+			t.activeProxyDiag = proxyDiag
 			reducedResult, reducedScoreInfo, recvErr = t.consumeSearchResultStream(result.Stream, searchRequest, scoreInfo, collectMetadata)
+			t.activeProxyDiag = nil
 			closeErr = result.Stream.Close()
+		}
+		if proxyDiag != nil {
+			if recvErr != nil {
+				proxyDiag.SetOutcome("recv_err:" + recvErr.Error())
+			} else if closeErr != nil {
+				proxyDiag.SetOutcome("close_err:" + closeErr.Error())
+			} else {
+				proxyDiag.SetOutcome("ok")
+			}
+			proxyDiag.AddEvent(reduce.DiagEvent{Kind: "proxy_stream_closed"})
+			proxyDiag.Flush(attemptCtx)
 		}
 		retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
 		if recvErr != nil {
@@ -1973,6 +2022,7 @@ func (t *SearchTask) consumeSearchResultStream(
 	scoreInfo searchScoreInfo,
 	collectMetadata func(*internalpb.SearchResults),
 ) (*milvuspb.SearchResults, searchScoreInfo, error) {
+	proxyDiag := t.activeProxyDiag
 	preserveCandidates := t.GetIsAdvanced() && (t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0 || request.GetGroupByFieldId() > 0 || len(request.GetGroupByFieldIds()) > 0)
 	offset := request.GetOffset()
 	limit := request.GetTopk() - offset
@@ -2003,6 +2053,7 @@ func (t *SearchTask) consumeSearchResultStream(
 	}
 	seenPerQuery := make([]int64, request.GetNq())
 	var resultSize int64
+	var finalChunks int64
 	for {
 		chunk, recvErr := stream.Recv()
 		if errors.Is(recvErr, io.EOF) {
@@ -2014,6 +2065,7 @@ func (t *SearchTask) consumeSearchResultStream(
 		if chunk == nil || chunk.GetResultData() == nil {
 			return nil, scoreInfo, merr.WrapErrServiceInternalMsg("final ReduceStream returned a CHUNK without result data")
 		}
+		finalChunks++
 
 		collectMetadata(chunk)
 		if chunk.GetMetricType() != "" {
@@ -2032,6 +2084,16 @@ func (t *SearchTask) consumeSearchResultStream(
 			return nil, scoreInfo, appendErr
 		}
 		resultSize += appendedSize
+		if proxyDiag != nil {
+			proxyDiag.SetBufferSourceBytes("proxy_final_output", int64(proto.Size(data)))
+			if proxyDiag.CancelAfterChunk > 0 && finalChunks >= proxyDiag.CancelAfterChunk {
+				proxyDiag.AddEvent(reduce.DiagEvent{
+					Kind:    "proxy_diag_cancel_after_chunk",
+					ChunkNo: int(finalChunks),
+				})
+				return nil, scoreInfo, context.Canceled
+			}
+		}
 		if resultSize > paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64() {
 			return nil, scoreInfo, merr.WrapErrParameterInvalidMsg(
 				"search results exceed the maxOutputSize Limit %d", paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())

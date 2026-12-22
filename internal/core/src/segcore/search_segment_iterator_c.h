@@ -30,15 +30,32 @@ extern "C" {
 
 typedef void* CSearchSegmentIterator;
 
+typedef struct CSearchSegmentIteratorDiagStats {
+    int64_t iter_workspace_bytes;
+    int64_t group_map_bytes;
+    int64_t filter_and_meta_bytes;
+    int64_t candidates_examined;
+    int64_t refine_examined;
+    int64_t io_count;
+    uint64_t index_identity;
+    bool index_is_cached_slot;
+    bool index_used_pin_cells;
+    bool iterator_alive;
+    bool index_reader_alive;
+    bool query_state_released;
+} CSearchSegmentIteratorDiagStats;
+
 typedef struct CSearchSegmentIteratorChunk {
     CProto proto;  // Serialized milvus.proto.schema.SearchResultData when !eof.
     int64_t scanned_remote_bytes;
     int64_t scanned_total_bytes;
     int64_t pulled_count;  // Number of valid hits returned by progressive vector_search in this pull.
+    int64_t accepted_count;
     int64_t total_data_cnt;
     bool used_interim_index;
     bool is_first_chunk;
     bool eof;
+    CSearchSegmentIteratorDiagStats diag;
 } CSearchSegmentIteratorChunk;
 
 // Asynchronously opens a sealed plain ANN search iterator on one segment,
@@ -78,6 +95,10 @@ AsyncNextSearchSegmentIterator(CTraceContext c_trace,
 
 void
 DeleteSearchSegmentIteratorChunk(CSearchSegmentIteratorChunk* chunk);
+
+void
+GetSearchSegmentIteratorDiagStats(CSearchSegmentIterator c_iter,
+                                  CSearchSegmentIteratorDiagStats* out);
 
 // Destroys the native iterator and its owned inputs in reverse dependency
 // order. Caller must wait for any in-flight open/next future to complete first.

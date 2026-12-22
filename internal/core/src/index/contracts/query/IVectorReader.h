@@ -48,10 +48,21 @@ struct VectorSearchParams {
     tracer::TraceContext trace_ctx_;
 };
 
+struct VectorIndexPinInfo {
+    uint64_t index_identity{0};
+    bool is_cached_slot{false};
+    bool used_pin_cells{false};
+};
+
 /** @brief Vector operations use the context bound by IIndex::CreateReader. */
 class IVectorReader {
  public:
     virtual ~IVectorReader() = default;
+
+    virtual VectorIndexPinInfo
+    PinInfo() const {
+        return {};
+    }
 
     virtual void
     Search(const DatasetPtr& dataset,

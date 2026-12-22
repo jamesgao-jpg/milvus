@@ -79,7 +79,8 @@ class VectorIndex final : public IIndex,
     };
     // Keeps the exact engine cell alive through a reader or iterator.
     std::shared_ptr<const KnowhereEngine>
-    PinEngine(milvus::OpContext* op_ctx) const;
+    PinEngine(milvus::OpContext* op_ctx,
+              bool* used_pin_cells = nullptr) const;
 
     std::variant<std::shared_ptr<const KnowhereEngine>, CachedEngine> engine_;
     Backend backend_{Backend::Memory};
@@ -191,6 +192,9 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     GetEmbListByIds(const DatasetPtr& dataset,
                     const std::string& metric_type) const override;
 
+    VectorIndexPinInfo
+    PinInfo() const override;
+
  private:
     friend class VectorIndex;
     VectorIndexReader(std::shared_ptr<const VectorIndex> index,
@@ -259,8 +263,9 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
 
     const std::shared_ptr<const KnowhereEngine>&
     GetEngine() const {
-        std::call_once(engine_once_,
-                       [this] { engine_ = index_->PinEngine(op_ctx_); });
+        std::call_once(engine_once_, [this] {
+            engine_ = index_->PinEngine(op_ctx_, &used_pin_cells_);
+        });
         return engine_;
     }
 
@@ -268,6 +273,7 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     milvus::OpContext* const op_ctx_;
     mutable std::once_flag engine_once_;
     mutable std::shared_ptr<const KnowhereEngine> engine_;
+    mutable bool used_pin_cells_{false};
 };
 
 }  // namespace milvus::index

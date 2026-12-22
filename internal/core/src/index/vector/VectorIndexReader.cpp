@@ -235,7 +235,10 @@ VectorIndex::Metadata() const {
 }
 
 std::shared_ptr<const KnowhereEngine>
-VectorIndex::PinEngine(milvus::OpContext* op_ctx) const {
+VectorIndex::PinEngine(milvus::OpContext* op_ctx, bool* used_pin_cells) const {
+    if (used_pin_cells != nullptr) {
+        *used_pin_cells = false;
+    }
     if (const auto* resident =
             std::get_if<std::shared_ptr<const KnowhereEngine>>(&engine_))
         return *resident;
@@ -248,10 +251,34 @@ VectorIndex::PinEngine(milvus::OpContext* op_ctx) const {
             cachinglayer::SemiInlineGet(cached.slot->PinCells(op_ctx, {0}));
         const auto* cell = pin->get_ith_cell(0);
         engine = {std::move(pin), cell};
+        if (used_pin_cells != nullptr) {
+            *used_pin_cells = true;
+        }
     }
     AssertInfo(engine && engine->PhysicalType() == cached.physical_type,
                "cached vector engine disagrees with metadata");
     return engine;
+}
+
+VectorIndexPinInfo
+VectorIndexReader::PinInfo() const {
+    VectorIndexPinInfo info;
+    if (!index_) {
+        return info;
+    }
+    if (const auto* cached =
+            std::get_if<VectorIndex::CachedEngine>(&index_->engine_)) {
+        info.index_identity = reinterpret_cast<uint64_t>(cached->slot.get());
+        info.is_cached_slot = true;
+        info.used_pin_cells = used_pin_cells_;
+    } else if (const auto* resident =
+                   std::get_if<std::shared_ptr<const KnowhereEngine>>(
+                       &index_->engine_)) {
+        info.index_identity = reinterpret_cast<uint64_t>(resident->get());
+        info.is_cached_slot = false;
+        info.used_pin_cells = false;
+    }
+    return info;
 }
 
 void

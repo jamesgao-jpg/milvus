@@ -595,6 +595,97 @@ GetSearchResultValidCount(CSearchResult search_result) {
     return res->valid_count_;
 }
 
+void
+GetSearchResultDiagStats(CSearchResult search_result,
+                         CSearchResultDiagStats* out) {
+    if (out == nullptr) {
+        return;
+    }
+    std::memset(out, 0, sizeof(CSearchResultDiagStats));
+    auto* res = static_cast<milvus::SearchResult*>(search_result);
+    if (res == nullptr) {
+        return;
+    }
+    size_t result_bytes = sizeof(*res);
+    result_bytes += res->distances_.capacity() * sizeof(float);
+    result_bytes += res->seg_offsets_.capacity() * sizeof(int64_t);
+    result_bytes += res->result_offsets_.capacity() * sizeof(int64_t);
+    result_bytes += res->element_indices_.capacity() * sizeof(int32_t);
+    result_bytes += res->topk_per_nq_prefix_sum_.capacity() * sizeof(size_t);
+    result_bytes += res->primary_keys_.capacity() * sizeof(milvus::PkType);
+    for (const auto& pk : res->primary_keys_) {
+        if (const auto* s = std::get_if<std::string>(&pk)) {
+            result_bytes += s->capacity();
+        }
+    }
+    if (res->composite_group_by_values_.has_value()) {
+        const auto& grp = res->composite_group_by_values_.value();
+        result_bytes += grp.capacity() * sizeof(milvus::CompositeGroupKey);
+        for (const auto& k : grp) {
+            if (k.values_.size() > 4) {
+                result_bytes +=
+                    k.values_.capacity() * sizeof(milvus::GroupByValueType);
+            }
+            for (const auto& v : k.values_) {
+                if (v.has_value()) {
+                    if (const auto* s = std::get_if<std::string>(&v.value())) {
+                        result_bytes += s->capacity();
+                    }
+                }
+            }
+        }
+    }
+    for (const auto& [_, field_arr] : res->output_fields_data_) {
+        if (field_arr != nullptr) {
+            result_bytes += static_cast<size_t>(field_arr->ByteSizeLong());
+        }
+    }
+
+    size_t filter_bytes = 0;
+    for (const auto& bs : res->pinned_bitsets_) {
+        if (bs != nullptr) {
+            filter_bytes += bs->size_in_bytes();
+        }
+    }
+
+    size_t iter_bytes = 0;
+    int64_t iter_count = 0;
+    int64_t live_cand = 0;
+    int64_t live_refine = 0;
+    int64_t live_io = 0;
+    if (res->vector_iterators_.has_value()) {
+        for (const auto& it : res->vector_iterators_.value()) {
+            if (it != nullptr) {
+                ++iter_count;
+                iter_bytes += it->MemoryUsageBytes();
+                live_cand += it->CandidatesExamined();
+                live_refine += it->RefineExamined();
+                live_io += it->IOCount();
+            }
+        }
+    }
+
+    out->result_bytes = static_cast<int64_t>(result_bytes);
+    out->filter_bitset_bytes = static_cast<int64_t>(filter_bytes);
+    out->retained_iter_bytes = static_cast<int64_t>(iter_bytes);
+    out->retained_iter_count = iter_count;
+    out->retained_resource_pins =
+        static_cast<int64_t>(res->resource_pins_.size());
+    out->index_identity = res->diag_index_identity_;
+    out->index_is_cached_slot = res->diag_index_is_cached_slot_;
+    out->index_used_pin_cells = res->diag_index_used_pin_cells_;
+    out->read_lease_held = (res->read_lease_ != nullptr);
+    out->read_snapshot_held = (res->read_snapshot_ != nullptr);
+    out->hits_produced = static_cast<int64_t>(res->seg_offsets_.size());
+    out->groupby_pulled_count = res->diag_groupby_pulled_count_;
+    out->groupby_peak_map_bytes = res->diag_groupby_peak_map_bytes_;
+    out->candidates_examined =
+        res->diag_candidates_examined_ > 0 ? res->diag_candidates_examined_ : live_cand;
+    out->refine_examined =
+        res->diag_refine_examined_ > 0 ? res->diag_refine_examined_ : live_refine;
+    out->io_count = res->diag_io_count_ > 0 ? res->diag_io_count_ : live_io;
+}
+
 // Verifies the plan's external field references against the loaded manifest,
 // after LazyCheckSchema refreshed the segment schema and manifest view.
 // Optionally ignores fields that the current execution path will not access.

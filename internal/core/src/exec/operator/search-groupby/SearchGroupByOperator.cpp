@@ -223,7 +223,8 @@ GroupIteratorResult(const std::shared_ptr<VectorIterator>& iterator,
                     std::vector<int64_t>& offsets,
                     std::vector<float>& distances,
                     const SearchInfo& search_info,
-                    std::vector<int32_t>* element_indices) {
+                    std::vector<int32_t>* element_indices,
+                    SearchResult* search_result = nullptr) {
     // 1. Create group map for composite keys
     CompositeGroupByMap groupMap(search_info.topk_,
                                  search_info.group_size_,
@@ -239,11 +240,13 @@ GroupIteratorResult(const std::shared_ptr<VectorIterator>& iterator,
     //query and search possibly
     std::vector<GroupedResult> res;
     CompositeGroupKey scratch_key;
+    int64_t pulled_count = 0;
     while (iterator->HasNext() && !groupMap.IsGroupResEnough()) {
         auto offset_dis_pair = iterator->Next();
         AssertInfo(offset_dis_pair.has_value(),
                    "Wrong state! iterator cannot return valid result whereas "
                    "it still tells hasNext");
+        ++pulled_count;
         auto raw_offset = offset_dis_pair.value().first;
         auto dis = offset_dis_pair.value().second;
 
@@ -268,6 +271,17 @@ GroupIteratorResult(const std::shared_ptr<VectorIterator>& iterator,
             res.emplace_back(GroupedResult{
                 row_offset, element_index, dis, std::move(scratch_key)});
         }
+    }
+
+    if (search_result != nullptr) {
+        search_result->diag_groupby_pulled_count_ += pulled_count;
+        search_result->diag_groupby_peak_map_bytes_ = std::max(
+            search_result->diag_groupby_peak_map_bytes_,
+            static_cast<int64_t>(groupMap.MemoryUsageBytes()));
+        search_result->diag_candidates_examined_ +=
+            iterator->CandidatesExamined();
+        search_result->diag_refine_examined_ += iterator->RefineExamined();
+        search_result->diag_io_count_ += iterator->IOCount();
     }
 
     // 3. Sort based on distances and metrics
@@ -347,7 +361,8 @@ SearchGroupBy(milvus::OpContext* op_ctx,
                             seg_offsets,
                             distances,
                             search_info,
-                            element_indices);
+                            element_indices,
+                            search_result);
         topk_per_nq_prefix_sum.push_back(seg_offsets.size());
     }
 }

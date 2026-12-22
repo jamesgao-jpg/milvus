@@ -110,6 +110,26 @@ class VectorIterator {
 
     virtual std::optional<std::pair<int64_t, float>>
     Next() = 0;
+
+    virtual size_t
+    MemoryUsageBytes() const noexcept {
+        return 0;
+    }
+
+    virtual int64_t
+    CandidatesExamined() const noexcept {
+        return 0;
+    }
+
+    virtual int64_t
+    RefineExamined() const noexcept {
+        return 0;
+    }
+
+    virtual int64_t
+    IOCount() const noexcept {
+        return 0;
+    }
 };
 
 // Multi-way merge iterator for vector search results from multiple chunks
@@ -200,6 +220,52 @@ class ChunkMergeIterator : public VectorIterator {
                 heap_.push(off_dis_pair);
             }
         }
+    }
+
+    size_t
+    MemoryUsageBytes() const noexcept override {
+        size_t bytes =
+            sizeof(*this) +
+            iterators_.capacity() * sizeof(knowhere::IndexNode::IteratorPtr);
+        for (const auto& it : iterators_) {
+            if (it != nullptr) {
+                bytes += it->MemoryUsageBytes();
+            }
+        }
+        return bytes;
+    }
+
+    int64_t
+    CandidatesExamined() const noexcept override {
+        int64_t total = 0;
+        for (const auto& it : iterators_) {
+            if (it != nullptr) {
+                total += it->CandidatesExamined();
+            }
+        }
+        return total;
+    }
+
+    int64_t
+    RefineExamined() const noexcept override {
+        int64_t total = 0;
+        for (const auto& it : iterators_) {
+            if (it != nullptr) {
+                total += it->RefineExamined();
+            }
+        }
+        return total;
+    }
+
+    int64_t
+    IOCount() const noexcept override {
+        int64_t total = 0;
+        for (const auto& it : iterators_) {
+            if (it != nullptr) {
+                total += it->IOCount();
+            }
+        }
+        return total;
     }
 
  private:
@@ -434,6 +500,16 @@ struct SearchResult {
     // Set to -1 when not applicable (normal search mode)
     // Each segment's SearchResult has its own valid_count, preserved separately
     int64_t valid_count_ = -1;
+
+    // Resource-lifecycle diagnostic counters (read only when request tracing is active).
+    int64_t diag_groupby_pulled_count_{0};
+    int64_t diag_groupby_peak_map_bytes_{0};
+    int64_t diag_candidates_examined_{0};
+    int64_t diag_refine_examined_{0};
+    int64_t diag_io_count_{0};
+    uint64_t diag_index_identity_{0};
+    bool diag_index_is_cached_slot_{false};
+    bool diag_index_used_pin_cells_{false};
 };
 
 using SearchResultPtr = std::shared_ptr<SearchResult>;

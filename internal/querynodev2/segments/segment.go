@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -809,12 +810,30 @@ func (s *LocalSegment) openSearchSegmentIteratorWithSegment(ctx context.Context,
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		return nil, nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
 	}
+	reduce.GlobalActivePtrLocks.Add(1)
+	qnDiag := reduce.QNResourceDiagFromContext(ctx)
+	if qnDiag != nil {
+		qnDiag.UpdateSegment(s.ID(), func(seg *reduce.QNSegmentDiagSummary, nowUs int64) {
+			seg.PtrLockPinUs = nowUs
+		})
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "ptrlock_pin", SegID: s.ID()})
+	}
+	unpin := func() {
+		s.ptrLock.Unpin()
+		reduce.GlobalActivePtrLocks.Add(-1)
+		if qnDiag != nil {
+			qnDiag.UpdateSegment(s.ID(), func(seg *reduce.QNSegmentDiagSummary, nowUs int64) {
+				seg.PtrLockUnpinUs = nowUs
+			})
+			qnDiag.AddEvent(reduce.DiagEvent{Kind: "ptrlock_unpin", SegID: s.ID()})
+		}
+	}
 	iter, err := segcore.OpenSearchSegmentIterator(ctx, native, searchReq, fullTopK, batchSize, scaleFactor)
 	if err != nil {
-		s.ptrLock.Unpin()
+		unpin()
 		return nil, nil, err
 	}
-	return iter, s.ptrLock.Unpin, nil
+	return iter, unpin, nil
 }
 
 func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, native segcore.CSegment) (*segcore.SearchResult, error) {
@@ -823,7 +842,27 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 		// TODO: check if the segment is readable but not released. too many related logic need to be refactor.
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
 	}
-	defer s.ptrLock.Unpin()
+	reduce.GlobalActivePtrLocks.Add(1)
+	qnDiag := reduce.QNResourceDiagFromContext(ctx)
+	var nativeStartUs int64
+	if qnDiag != nil {
+		nativeStartUs = qnDiag.NowUs()
+		qnDiag.UpdateSegment(s.ID(), func(seg *reduce.QNSegmentDiagSummary, nowUs int64) {
+			seg.PtrLockPinUs = nowUs
+		})
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "ptrlock_pin", SegID: s.ID()})
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "batch_native_start", SegID: s.ID()})
+	}
+	defer func() {
+		s.ptrLock.Unpin()
+		reduce.GlobalActivePtrLocks.Add(-1)
+		if qnDiag != nil {
+			qnDiag.UpdateSegment(s.ID(), func(seg *reduce.QNSegmentDiagSummary, nowUs int64) {
+				seg.PtrLockUnpinUs = nowUs
+			})
+			qnDiag.AddEvent(reduce.DiagEvent{Kind: "ptrlock_unpin", SegID: s.ID()})
+		}
+	}()
 
 	hasIndex := s.ExistIndex(searchReq.SearchFieldID())
 	log := mlog.WithLazy(
@@ -841,6 +880,46 @@ func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore
 	if err != nil {
 		log.Warn(ctx, "Search failed")
 		return nil, err
+	}
+	if qnDiag != nil && !filterOnly {
+		stats := result.GetDiagStats()
+		qnDiag.UpdateSegment(s.ID(), func(seg *reduce.QNSegmentDiagSummary, nowUs int64) {
+			seg.PulledCandidates += stats.GroupByPulledCount
+			seg.CandExamined = stats.CandidatesExamined
+			seg.RefineExamined = stats.RefineExamined
+			seg.IOCount = stats.IOCount
+			seg.HitsReturnedToQN = stats.HitsProduced
+			seg.IdxID = stats.IndexIdentity
+			seg.IdxCached = stats.IndexIsCachedSlot
+			seg.IdxPinCells = stats.IndexUsedPinCells
+			seg.PeakBatchResultBytes = stats.ResultBytes
+			seg.PeakIterBytes = stats.RetainedIterBytes
+			seg.PeakGroupBytes = stats.GroupByPeakMapBytes
+			seg.PeakFilterMetaBytes = stats.FilterBitsetBytes
+			seg.RetainedIterCount = stats.RetainedIterCount
+			seg.RetainedResourcePins = stats.RetainedResourcePins
+			seg.ReadLeaseHeld = stats.ReadLeaseHeld
+		})
+		qnDiag.AddEvent(reduce.DiagEvent{
+			Kind:             "batch_native_end",
+			SegID:            s.ID(),
+			DurUs:            qnDiag.NowUs() - nativeStartUs,
+			BatchResultBytes: stats.ResultBytes,
+			IterBytes:        stats.RetainedIterBytes,
+			GroupBytes:       0, // stack-local CompositeGroupByMap destroyed when SearchGroupBy returns
+			FilterMetaBytes:  stats.FilterBitsetBytes,
+			Pulled:           stats.GroupByPulledCount,
+			Accepted:         stats.HitsProduced,
+			CandExamined:     stats.CandidatesExamined,
+			RefineExamined:   stats.RefineExamined,
+			IOCount:          stats.IOCount,
+			IterAlive:        reduce.BoolPtr(stats.RetainedIterCount > 0),
+			ReaderAlive:      reduce.BoolPtr(stats.RetainedResourcePins > 0),
+			IdxID:            stats.IndexIdentity,
+			IdxCached:        stats.IndexIsCachedSlot,
+			IdxPinCells:      stats.IndexUsedPinCells,
+			ReadLease:        stats.ReadLeaseHeld,
+		})
 	}
 	metrics.QueryNodeSQSegmentLatencyInCore.WithLabelValues(paramtable.GetStringNodeID(), metrics.SearchLabel).Observe(float64(tr.ElapseSpan().Microseconds()) / 1000.0)
 	if filterOnly {

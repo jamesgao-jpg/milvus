@@ -19,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -243,6 +244,14 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	)
 	searchStart := time.Now()
 	searchTimer := taskSegmentSearch.Begin()
+	qnDiag := reduce.QNResourceDiagFromContext(t.ctx)
+	if qnDiag != nil && selected != nil {
+		segIDs := make([]int64, len(selected))
+		for i, seg := range selected {
+			segIDs[i] = seg.ID()
+		}
+		qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.SelectedSegIDs = segIDs })
+	}
 	if selected != nil {
 		searchedSegments = selected
 		results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
@@ -270,7 +279,43 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	if selected == nil {
 		defer t.segmentManager.Segment.Unpin(searchedSegments)
 	}
-	defer segments.DeleteSearchResults(results)
+	var retainedPins int64
+	if len(results) > 0 {
+		reduce.GlobalActiveBatchResults.Add(int64(len(results)))
+		if qnDiag != nil {
+			for _, r := range results {
+				if r != nil {
+					retainedPins += r.GetDiagStats().RetainedResourcePins
+				}
+			}
+			if retainedPins > 0 {
+				reduce.GlobalActiveReaderPins.Add(retainedPins)
+			}
+		}
+	}
+	defer func() {
+		segments.DeleteSearchResults(results)
+		if len(results) > 0 {
+			reduce.GlobalActiveBatchResults.Add(-int64(len(results)))
+			if retainedPins > 0 {
+				reduce.GlobalActiveReaderPins.Add(-retainedPins)
+			}
+		}
+		if qnDiag != nil {
+			for _, seg := range searchedSegments {
+				qnDiag.AddEvent(reduce.DiagEvent{
+					Kind:             "batch_delete_result",
+					SegID:            seg.ID(),
+					BatchResultBytes: 0,
+					IterBytes:        0,
+					FilterMetaBytes:  0,
+					IterAlive:        reduce.BoolPtr(false),
+					ReaderAlive:      reduce.BoolPtr(false),
+					ReadLease:        false,
+				})
+			}
+		}
+	}()
 	if err != nil {
 		return err
 	}
@@ -380,11 +425,37 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 	if preparedChains.l0 != nil {
 		l0InputPlan = preparedChains.l0.inputPlan
 	}
+	if qnDiag != nil {
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "batch_reduce_start"})
+	}
 	arrowExportStart := time.Now()
 	segDFs, err := t.exportSearchResultsAsArrow(results, searchReq.Plan(), l0InputPlan)
 	taskArrowExport.Observe(time.Since(arrowExportStart), stage.Outcome(err))
 	if err != nil {
 		return err
+	}
+	if qnDiag != nil {
+		// Re-read result bytes after PrepareSearchResultsForExport populated primary_keys_.
+		for i, r := range results {
+			if r != nil && i < len(searchedSegments) {
+				st := r.GetDiagStats()
+				qnDiag.UpdateSegment(searchedSegments[i].ID(), func(seg *reduce.QNSegmentDiagSummary, _ int64) {
+					if st.ResultBytes > seg.PeakBatchResultBytes {
+						seg.PeakBatchResultBytes = st.ResultBytes
+					}
+				})
+				qnDiag.AddEvent(reduce.DiagEvent{
+					Kind:             "batch_post_prepare",
+					SegID:            searchedSegments[i].ID(),
+					BatchResultBytes: st.ResultBytes,
+					IterBytes:        st.RetainedIterBytes,
+					FilterMetaBytes:  st.FilterBitsetBytes,
+					IterAlive:        reduce.BoolPtr(st.RetainedIterCount > 0),
+					ReaderAlive:      reduce.BoolPtr(st.RetainedResourcePins > 0),
+					ReadLease:        st.ReadLeaseHeld,
+				})
+			}
+		}
 	}
 	releaseSegmentFrames := func() {
 		for _, df := range segDFs {
@@ -490,6 +561,9 @@ func (t *SearchTask) execute(selected []segments.Segment) (retErr error) {
 		metrics.ReduceSegments,
 		metrics.BatchReduce).
 		Observe(float64(reduceTR.RecordSpan().Microseconds()) / 1000.0)
+	if qnDiag != nil {
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "batch_reduce_end"})
+	}
 	return nil
 }
 
@@ -521,6 +595,9 @@ func cancellationOf(ctx context.Context) error {
 // direction: it would only be dropped again at dequeue.
 func (t *SearchTask) Merge(other *SearchTask) bool {
 	if cancellationOf(t.ctx) != nil || cancellationOf(other.ctx) != nil {
+		return false
+	}
+	if reduce.QNResourceDiagFromContext(t.ctx) != nil || reduce.QNResourceDiagFromContext(other.ctx) != nil {
 		return false
 	}
 	if !t.canMerge(other) {

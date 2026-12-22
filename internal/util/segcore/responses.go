@@ -56,6 +56,52 @@ func (r *SearchResult) ValidCount() int64 {
 	return int64(C.GetSearchResultValidCount(r.cSearchResult))
 }
 
+// SearchResultDiagStats carries opt-in native resource lifecycle diagnostics for Batch SearchResult.
+type SearchResultDiagStats struct {
+	ResultBytes          int64
+	FilterBitsetBytes    int64
+	RetainedIterBytes    int64
+	RetainedIterCount    int64
+	RetainedResourcePins int64
+	IndexIdentity        uint64
+	IndexIsCachedSlot    bool
+	IndexUsedPinCells    bool
+	ReadLeaseHeld        bool
+	ReadSnapshotHeld     bool
+	HitsProduced         int64
+	GroupByPulledCount   int64
+	GroupByPeakMapBytes  int64
+	CandidatesExamined   int64
+	RefineExamined       int64
+	IOCount              int64
+}
+
+func (r *SearchResult) GetDiagStats() SearchResultDiagStats {
+	if r == nil || r.cSearchResult == nil {
+		return SearchResultDiagStats{}
+	}
+	var cStats C.CSearchResultDiagStats
+	C.GetSearchResultDiagStats(r.cSearchResult, &cStats)
+	return SearchResultDiagStats{
+		ResultBytes:          int64(cStats.result_bytes),
+		FilterBitsetBytes:    int64(cStats.filter_bitset_bytes),
+		RetainedIterBytes:    int64(cStats.retained_iter_bytes),
+		RetainedIterCount:    int64(cStats.retained_iter_count),
+		RetainedResourcePins: int64(cStats.retained_resource_pins),
+		IndexIdentity:        uint64(cStats.index_identity),
+		IndexIsCachedSlot:    bool(cStats.index_is_cached_slot),
+		IndexUsedPinCells:    bool(cStats.index_used_pin_cells),
+		ReadLeaseHeld:        bool(cStats.read_lease_held),
+		ReadSnapshotHeld:     bool(cStats.read_snapshot_held),
+		HitsProduced:         int64(cStats.hits_produced),
+		GroupByPulledCount:   int64(cStats.groupby_pulled_count),
+		GroupByPeakMapBytes:  int64(cStats.groupby_peak_map_bytes),
+		CandidatesExamined:   int64(cStats.candidates_examined),
+		RefineExamined:       int64(cStats.refine_examined),
+		IOCount:              int64(cStats.io_count),
+	}
+}
+
 type RetrieveResult struct {
 	cRetrieveResult *C.CRetrieveResult
 }

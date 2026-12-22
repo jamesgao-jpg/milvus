@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -68,7 +70,18 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					return client.prepareSearchOptimization(ctx, response, shard, req.TotalChannelNum, &stage, nil)
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
-					response, err := client.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
+					rpcCtx := ctx
+					proxyDiag := reduce.ProxyResourceDiagFromContext(ctx)
+					var rpcStartUs int64
+					if diagCfg := reduce.ResourceDiagConfigFromContext(ctx); diagCfg.Enabled() {
+						diagCfg.VChannel = req.VChannel
+						rpcCtx = reduce.AppendResourceDiagOutgoingMetadata(rpcCtx, diagCfg)
+					}
+					if proxyDiag != nil {
+						rpcStartUs = proxyDiag.NowUs()
+						proxyDiag.AddEvent(reduce.DiagEvent{Kind: "proxy_batch_rpc_start", Worker: node.String(), VChannel: req.VChannel})
+					}
+					response, err := client.queryServiceClient.SearchOnView(rpcCtx, node, &viewpb.SearchOnViewRequest{
 						ExecutionOptions:    stage.options,
 						SubExecutionOptions: stage.subOptions,
 						LegacyReq:           legacySearchRequestForNode(plan, node),
@@ -78,6 +91,23 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					})
 					if err != nil {
 						return err
+					}
+					if proxyDiag != nil {
+						wireBytes := int64(proto.Size(response))
+						hits := int64(len(response.GetLegacyResults().GetResultData().GetScores()))
+						proxyDiag.UpdateWorker(node.String(), req.VChannel, func(w *reduce.ProxyWorkerDiagSummary) {
+							w.ChunksReceived++
+							w.HitsReceived += hits
+							w.WireBytes += wireBytes
+						})
+						proxyDiag.AddEvent(reduce.DiagEvent{
+							Kind:     "proxy_batch_rpc_end",
+							Worker:   node.String(),
+							VChannel: req.VChannel,
+							DurUs:    proxyDiag.NowUs() - rpcStartUs,
+							Accepted: hits,
+						})
+						proxyDiag.SetBufferSourceBytes("batch_collector:"+shard.String()+":"+node.String(), wireBytes)
 					}
 					if response.GetLegacyResults() == nil {
 						return merr.WrapErrServiceInternalMsg("missing legacy search result for shard %s", shard.String())

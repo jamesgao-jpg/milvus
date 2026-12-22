@@ -195,18 +195,24 @@ type SearchInfo struct {
 	// streamOverrides holds optional per-request ReduceStream / segmentIterator overrides
 	// parsed and stripped from search params before reaching Knowhere.
 	streamOverrides reduce.SearchStreamOverrides
+	diagCfg         reduce.ResourceDiagConfig
 }
 
 const (
-	orderByNullsFirst   = "nulls_first"
-	orderByNullsLast    = "nulls_last"
-	reduceStreamModeKey = "reduce_stream_mode"
-	iterBatchSizeKey    = "iter_batch_size"
-	iterPrefillKey      = "iter_prefill"
+	orderByNullsFirst       = "nulls_first"
+	orderByNullsLast        = "nulls_last"
+	reduceStreamModeKey     = "reduce_stream_mode"
+	iterBatchSizeKey        = "iter_batch_size"
+	iterPrefillKey          = "iter_prefill"
+	diagTraceIDKey          = "diag_trace_id"
+	diagDelayMsKey          = "diag_delay_ms"
+	diagDelayTargetQNKey    = "diag_delay_target_qn"
+	diagCancelAfterChunkKey = "diag_cancel_after_chunk"
 )
 
-func parseAndStripReduceStreamOverrides(searchParamStr string, searchParamsPair []*commonpb.KeyValuePair) (string, reduce.SearchStreamOverrides, error) {
+func parseAndStripReduceStreamOverrides(searchParamStr string, searchParamsPair []*commonpb.KeyValuePair) (string, reduce.SearchStreamOverrides, reduce.ResourceDiagConfig, error) {
 	var out reduce.SearchStreamOverrides
+	var diag reduce.ResourceDiagConfig
 	parseMode := func(raw string) error {
 		v := strings.TrimSpace(raw)
 		switch v {
@@ -242,38 +248,42 @@ func parseAndStripReduceStreamOverrides(searchParamStr string, searchParamsPair 
 
 	if v, err := funcutil.GetAttrByKeyFromRepeatedKV(reduceStreamModeKey, searchParamsPair); err == nil && v != "" {
 		if err := parseMode(v); err != nil {
-			return "", out, err
+			return "", out, diag, err
 		}
 	}
 	if v, err := funcutil.GetAttrByKeyFromRepeatedKV(iterBatchSizeKey, searchParamsPair); err == nil && v != "" {
 		if err := parseBatchSize(v); err != nil {
-			return "", out, err
+			return "", out, diag, err
 		}
 	}
 	if v, err := funcutil.GetAttrByKeyFromRepeatedKV(iterPrefillKey, searchParamsPair); err == nil && v != "" {
 		if err := parsePrefill(v); err != nil {
-			return "", out, err
+			return "", out, diag, err
 		}
 	}
 
 	if searchParamStr == "" || (!strings.Contains(searchParamStr, reduceStreamModeKey) &&
 		!strings.Contains(searchParamStr, iterBatchSizeKey) &&
-		!strings.Contains(searchParamStr, iterPrefillKey)) {
-		return searchParamStr, out, nil
+		!strings.Contains(searchParamStr, iterPrefillKey) &&
+		!strings.Contains(searchParamStr, diagTraceIDKey) &&
+		!strings.Contains(searchParamStr, diagDelayMsKey) &&
+		!strings.Contains(searchParamStr, diagDelayTargetQNKey) &&
+		!strings.Contains(searchParamStr, diagCancelAfterChunkKey)) {
+		return searchParamStr, out, diag, nil
 	}
 
 	var rawMap map[string]any
 	if err := json.Unmarshal([]byte(searchParamStr), &rawMap); err != nil || rawMap == nil {
-		return searchParamStr, out, nil
+		return searchParamStr, out, diag, nil
 	}
 	stripped := false
 	if val, ok := rawMap[reduceStreamModeKey]; ok {
 		s, ok := val.(string)
 		if !ok {
-			return "", out, merr.WrapErrParameterInvalidMsg("%s must be a string", reduceStreamModeKey)
+			return "", out, diag, merr.WrapErrParameterInvalidMsg("%s must be a string", reduceStreamModeKey)
 		}
 		if err := parseMode(s); err != nil {
-			return "", out, err
+			return "", out, diag, err
 		}
 		delete(rawMap, reduceStreamModeKey)
 		stripped = true
@@ -282,16 +292,16 @@ func parseAndStripReduceStreamOverrides(searchParamStr string, searchParamsPair 
 		switch v := val.(type) {
 		case float64:
 			if v != math.Trunc(v) || v < -1 {
-				return "", out, merr.WrapErrParameterInvalidMsg("%s [%v] is invalid, expected integer >= -1", iterBatchSizeKey, v)
+				return "", out, diag, merr.WrapErrParameterInvalidMsg("%s [%v] is invalid, expected integer >= -1", iterBatchSizeKey, v)
 			}
 			out.BatchSize = int64(v)
 			out.HasBatchSize = true
 		case string:
 			if err := parseBatchSize(v); err != nil {
-				return "", out, err
+				return "", out, diag, err
 			}
 		default:
-			return "", out, merr.WrapErrParameterInvalidMsg("%s must be an integer >= -1", iterBatchSizeKey)
+			return "", out, diag, merr.WrapErrParameterInvalidMsg("%s must be an integer >= -1", iterBatchSizeKey)
 		}
 		delete(rawMap, iterBatchSizeKey)
 		stripped = true
@@ -303,22 +313,64 @@ func parseAndStripReduceStreamOverrides(searchParamStr string, searchParamsPair 
 			out.HasPrefill = true
 		case string:
 			if err := parsePrefill(v); err != nil {
-				return "", out, err
+				return "", out, diag, err
 			}
 		default:
-			return "", out, merr.WrapErrParameterInvalidMsg("%s must be a boolean", iterPrefillKey)
+			return "", out, diag, merr.WrapErrParameterInvalidMsg("%s must be a boolean", iterPrefillKey)
 		}
 		delete(rawMap, iterPrefillKey)
 		stripped = true
 	}
+	if val, ok := rawMap[diagTraceIDKey]; ok {
+		if s, ok := val.(string); ok {
+			diag.TraceID = strings.TrimSpace(s)
+		}
+		delete(rawMap, diagTraceIDKey)
+		stripped = true
+	}
+	if val, ok := rawMap[diagDelayMsKey]; ok {
+		switch v := val.(type) {
+		case float64:
+			if v >= 0 {
+				diag.DelayMs = int64(v)
+			}
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+				diag.DelayMs = n
+			}
+		}
+		delete(rawMap, diagDelayMsKey)
+		stripped = true
+	}
+	if val, ok := rawMap[diagDelayTargetQNKey]; ok {
+		if s, ok := val.(string); ok {
+			diag.DelayTargetQN = strings.TrimSpace(s)
+		}
+		delete(rawMap, diagDelayTargetQNKey)
+		stripped = true
+	}
+	if val, ok := rawMap[diagCancelAfterChunkKey]; ok {
+		switch v := val.(type) {
+		case float64:
+			if v >= 0 {
+				diag.CancelAfterChunk = int64(v)
+			}
+		case string:
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+				diag.CancelAfterChunk = n
+			}
+		}
+		delete(rawMap, diagCancelAfterChunkKey)
+		stripped = true
+	}
 	if !stripped {
-		return searchParamStr, out, nil
+		return searchParamStr, out, diag, nil
 	}
 	cleaned, err := json.Marshal(rawMap)
 	if err != nil {
-		return "", out, merr.WrapErrParameterInvalidErr(err, "failed to serialize cleaned search params")
+		return "", out, diag, merr.WrapErrParameterInvalidErr(err, "failed to serialize cleaned search params")
 	}
-	return string(cleaned), out, nil
+	return string(cleaned), out, diag, nil
 }
 
 // DetermineSearchType classifies the search based on the parsed search info
@@ -883,7 +935,7 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	if err != nil {
 		searchParamStr = ""
 	}
-	searchParamStr, streamOverrides, err := parseAndStripReduceStreamOverrides(searchParamStr, searchParamsPair)
+	searchParamStr, streamOverrides, diagCfg, err := parseAndStripReduceStreamOverrides(searchParamStr, searchParamsPair)
 	if err != nil {
 		return nil, err
 	}
@@ -979,6 +1031,7 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 		isRangeSearch:   isRangeSearch,
 		requestedLimit:  requestedLimit,
 		streamOverrides: streamOverrides,
+		diagCfg:         diagCfg,
 	}, nil
 }
 

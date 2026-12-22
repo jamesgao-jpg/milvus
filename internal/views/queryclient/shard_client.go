@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"io"
+	"strconv"
 	"sync"
 	"time"
 
@@ -55,10 +56,14 @@ type workerReduceStream[T any] struct {
 	node         qviews.WorkNode
 	shardID      qviews.ShardID
 	onFirstChunk func(T) error // Adds attempt-local Search metadata exactly once.
+	onRecvChunk  func(T, error)
 }
 
 func (s *workerReduceStream[T]) Recv() (T, error) {
 	chunk, err := s.ReduceStream.Recv()
+	if s.onRecvChunk != nil {
+		s.onRecvChunk(chunk, err)
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return chunk, &workNodeFailure{node: s.node, shardID: s.shardID, err: err}
 	}
@@ -217,7 +222,18 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 			return s.prepareSearchOptimization(ctx, response, shardID, req.TotalChannelNum, &stage, nil)
 		},
 		dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-			resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
+			rpcCtx := ctx
+			proxyDiag := reduce.ProxyResourceDiagFromContext(ctx)
+			var rpcStartUs int64
+			if diagCfg := reduce.ResourceDiagConfigFromContext(ctx); diagCfg.Enabled() {
+				diagCfg.VChannel = req.VChannel
+				rpcCtx = reduce.AppendResourceDiagOutgoingMetadata(rpcCtx, diagCfg)
+			}
+			if proxyDiag != nil {
+				rpcStartUs = proxyDiag.NowUs()
+				proxyDiag.AddEvent(reduce.DiagEvent{Kind: "proxy_batch_rpc_start", Worker: node.String(), VChannel: req.VChannel})
+			}
+			resp, err := s.queryServiceClient.SearchOnView(rpcCtx, node, &viewpb.SearchOnViewRequest{
 				ExecutionOptions:    stage.options,
 				SubExecutionOptions: stage.subOptions,
 				LegacyReq:           legacySearchRequestForNode(plan, node),
@@ -229,6 +245,23 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 			})
 			if err != nil {
 				return err
+			}
+			if proxyDiag != nil {
+				wireBytes := int64(proto.Size(resp))
+				hits := int64(len(resp.GetLegacyResults().GetResultData().GetScores()))
+				proxyDiag.UpdateWorker(node.String(), req.VChannel, func(w *reduce.ProxyWorkerDiagSummary) {
+					w.ChunksReceived++
+					w.HitsReceived += hits
+					w.WireBytes += wireBytes
+				})
+				proxyDiag.AddEvent(reduce.DiagEvent{
+					Kind:     "proxy_batch_rpc_end",
+					Worker:   node.String(),
+					VChannel: req.VChannel,
+					DurUs:    proxyDiag.NowUs() - rpcStartUs,
+					Accepted: hits,
+				})
+				proxyDiag.SetBufferSourceBytes("batch_collector:"+shardID.String()+":"+node.String(), wireBytes)
 			}
 			stage.merge(node, resp)
 			return req.Reducer.Add(shardID, resp)
@@ -346,6 +379,64 @@ func (s *shardViewQueryClient) SearchStreams(
 					if !req.streamOverrides.Empty() && !req.Req.GetIsAdvanced() {
 						workerCtx = reduce.WithSearchStreamOverrides(workerCtx, req.streamOverrides)
 					}
+					proxyDiag := reduce.ProxyResourceDiagFromContext(ctx)
+					if diagCfg := reduce.ResourceDiagConfigFromContext(ctx); diagCfg.Enabled() {
+						diagCfg.VChannel = req.VChannel
+						workerCtx = reduce.WithResourceDiagConfig(workerCtx, diagCfg)
+					}
+					if proxyDiag != nil && !req.Req.GetIsAdvanced() {
+						workerKey := node.String()
+						vch := req.VChannel
+						wCtx := workerCtx
+						workerCtx = reduce.WithBeforeCreditHook(workerCtx, func(creditNum int) {
+							if creditNum == 2 && proxyDiag.TryClaimDelay(workerKey) {
+								delay := time.Duration(proxyDiag.DelayMs) * time.Millisecond
+								startUs := proxyDiag.NowUs()
+								proxyDiag.AddEvent(reduce.DiagEvent{
+									Kind:     "proxy_credit_delay_start",
+									Worker:   workerKey,
+									VChannel: vch,
+									ChunkNo:  creditNum,
+									DurUs:    delay.Microseconds(),
+								})
+								timer := time.NewTimer(delay)
+								canceled := false
+								select {
+								case <-timer.C:
+								case <-wCtx.Done():
+									canceled = true
+									if !timer.Stop() {
+										select {
+										case <-timer.C:
+										default:
+										}
+									}
+								}
+								actualUs := proxyDiag.NowUs() - startUs
+								proxyDiag.UpdateWorker(workerKey, vch, func(w *reduce.ProxyWorkerDiagSummary) {
+									w.DelayRequestedMs = proxyDiag.DelayMs
+									w.DelayActualUs = actualUs
+									w.CanceledInDelay = canceled
+								})
+								proxyDiag.AddEvent(reduce.DiagEvent{
+									Kind:     "proxy_credit_delay_end",
+									Worker:   workerKey,
+									VChannel: vch,
+									ChunkNo:  creditNum,
+									DurUs:    actualUs,
+								})
+							}
+							proxyDiag.UpdateWorker(workerKey, vch, func(w *reduce.ProxyWorkerDiagSummary) {
+								w.CreditsSent++
+							})
+							proxyDiag.AddEvent(reduce.DiagEvent{
+								Kind:     "proxy_credit_send",
+								Worker:   workerKey,
+								VChannel: vch,
+								ChunkNo:  creditNum,
+							})
+						})
+					}
 					stream, err := s.queryServiceClient.SearchOnViewStream(workerCtx, node, &viewpb.SearchOnViewRequest{
 						LegacyReq: workerRequest, SegmentSelection: segmentSelection, ShardId: shardID.IntoProto(),
 						Version: plan.Version, Mvcc: plan.GetMvcc(), StreamChunkBytes: int64(chunkBytes), ExecutionOptions: subStage.options,
@@ -359,6 +450,37 @@ func (s *shardViewQueryClient) SearchStreams(
 					mu.Lock()
 					child := &workerReduceStream[*internalpb.SearchResults]{
 						ReduceStream: stream, node: node, shardID: shardID,
+					}
+					if proxyDiag != nil {
+						workerKey := node.String()
+						vch := req.VChannel
+						var chunkNum int
+						child.onRecvChunk = func(chunk *internalpb.SearchResults, recvErr error) {
+							if recvErr != nil {
+								kind := "proxy_worker_err"
+								if errors.Is(recvErr, io.EOF) {
+									kind = "proxy_worker_eof"
+								}
+								proxyDiag.AddEvent(reduce.DiagEvent{Kind: kind, Worker: workerKey, VChannel: vch})
+								return
+							}
+							chunkNum++
+							wireBytes := int64(proto.Size(chunk))
+							hits := int64(len(chunk.GetResultData().GetScores()))
+							proxyDiag.UpdateWorker(workerKey, vch, func(w *reduce.ProxyWorkerDiagSummary) {
+								w.ChunksReceived++
+								w.HitsReceived += hits
+								w.WireBytes += wireBytes
+							})
+							proxyDiag.AddEvent(reduce.DiagEvent{
+								Kind:     "proxy_worker_chunk",
+								Worker:   workerKey,
+								VChannel: vch,
+								ChunkNo:  chunkNum,
+								Accepted: hits,
+								Note:     strconv.FormatInt(wireBytes, 10),
+							})
+						}
 					}
 					if subStage.filters != nil || subStage.isTopkReduce || subStage.isRecallEvaluation {
 						// Include tuning flags even when no filter round ran.
@@ -386,6 +508,18 @@ func (s *shardViewQueryClient) SearchStreams(
 			var reducedStream searchreducestream.ReduceStream
 			if err == nil {
 				reducedStream, err = searchreducestream.NewShardReduceStream(request, children[index], chunkBytes)
+			}
+			if err == nil {
+				if proxyDiag := reduce.ProxyResourceDiagFromContext(ctx); proxyDiag != nil {
+					if ord, ok := reducedStream.(*searchreducestream.OrderedReduceStream); ok {
+						vchKey := "proxy_shard_buf:" + req.VChannel
+						ord.WithDiagObserver(&searchreducestream.OrderedReduceDiagObserver{
+							OnBufferBytes: func(totalBytes int64) {
+								proxyDiag.SetBufferSourceBytes(vchKey, totalBytes)
+							},
+						})
+					}
+				}
 			}
 			if err != nil {
 				cancelWorkers()

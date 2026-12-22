@@ -853,23 +853,76 @@ class SearchSegmentIterator {
          const tracer::TraceContext& trace_ctx,
          tracer::SpanPtr span,
          int64_t min_query_index) {
+        const bool had_live_iter = HasLiveIterator();
+        std::unique_ptr<CSearchSegmentIteratorChunk> chunk;
         if (mode_ == Mode::GroupBy) {
-            return NextGroupBy(cancel_token, std::move(span), min_query_index);
-        }
-        if (mode_ == Mode::RangeSearch) {
-            return NextRangeSearch(
+            chunk = NextGroupBy(cancel_token, std::move(span), min_query_index);
+        } else if (mode_ == Mode::RangeSearch) {
+            chunk =
+                NextRangeSearch(cancel_token, std::move(span), min_query_index);
+        } else if (mode_ == Mode::IterativeFilter) {
+            chunk = NextIterativeFilter(
                 cancel_token, std::move(span), min_query_index);
-        }
-        if (mode_ == Mode::IterativeFilter) {
-            return NextIterativeFilter(
+        } else if (mode_ == Mode::PlainANNIterator) {
+            chunk = NextPlainANNIterator(
                 cancel_token, std::move(span), min_query_index);
+        } else {
+            chunk = NextPlainANN(
+                cancel_token, trace_ctx, std::move(span), min_query_index);
         }
-        if (mode_ == Mode::PlainANNIterator) {
-            return NextPlainANNIterator(
-                cancel_token, std::move(span), min_query_index);
+        if (chunk != nullptr) {
+            FillDiagStats(&chunk->diag, had_live_iter && !HasLiveIterator());
         }
-        return NextPlainANN(
-            cancel_token, trace_ctx, std::move(span), min_query_index);
+        return chunk;
+    }
+
+    void
+    FillDiagStats(CSearchSegmentIteratorDiagStats* out,
+                  bool query_state_released = false) const {
+        if (out == nullptr) {
+            return;
+        }
+        std::memset(out, 0, sizeof(CSearchSegmentIteratorDiagStats));
+        size_t iter_bytes = 0;
+        size_t group_bytes = 0;
+        int64_t cand = released_candidates_examined_;
+        int64_t refine = released_refine_examined_;
+        int64_t io = released_io_count_;
+        bool any_iter_alive = false;
+        for (const auto& qs : queries_) {
+            if (qs.iterator != nullptr) {
+                any_iter_alive = true;
+                iter_bytes += qs.iterator->MemoryUsageBytes();
+                cand += qs.iterator->CandidatesExamined();
+                refine += qs.iterator->RefineExamined();
+                io += qs.iterator->IOCount();
+            }
+            if (qs.group_map.has_value()) {
+                group_bytes += qs.group_map->MemoryUsageBytes();
+            }
+        }
+        size_t meta_bytes = sizeof(*this) + query_blob_.capacity();
+        if (filter_col_owner_ != nullptr) {
+            meta_bytes += (filter_col_owner_->size() + 7) / 8;
+        }
+        if (index_reader_ != nullptr) {
+            if (const auto* vr = dynamic_cast<const index::IVectorReader*>(
+                    index_reader_.get())) {
+                const auto pin_info = vr->PinInfo();
+                out->index_identity = pin_info.index_identity;
+                out->index_is_cached_slot = pin_info.is_cached_slot;
+                out->index_used_pin_cells = pin_info.used_pin_cells;
+            }
+        }
+        out->iter_workspace_bytes = static_cast<int64_t>(iter_bytes);
+        out->group_map_bytes = static_cast<int64_t>(group_bytes);
+        out->filter_and_meta_bytes = static_cast<int64_t>(meta_bytes);
+        out->candidates_examined = cand;
+        out->refine_examined = refine;
+        out->io_count = io;
+        out->iterator_alive = any_iter_alive;
+        out->index_reader_alive = (index_reader_ != nullptr);
+        out->query_state_released = query_state_released;
     }
 
     std::unique_ptr<CSearchSegmentIteratorChunk>
@@ -1782,6 +1835,7 @@ class SearchSegmentIterator {
         std::sort(accepted.begin(), accepted.end(), CompareCandidate);
 
         const int64_t emit_n = static_cast<int64_t>(accepted.size());
+        chunk->accepted_count = emit_n;
         milvus::proto::schema::SearchResultData result_data;
         result_data.set_num_queries(nq_);
         result_data.set_top_k(full_topk_);
@@ -1936,8 +1990,23 @@ class SearchSegmentIterator {
         std::optional<exec::CompositeGroupByMap> group_map;
     };
 
-    static void
+    bool
+    HasLiveIterator() const {
+        for (const auto& qs : queries_) {
+            if (qs.iterator != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void
     ReleaseQueryState(QueryState& qs) {
+        if (qs.iterator != nullptr) {
+            released_candidates_examined_ += qs.iterator->CandidatesExamined();
+            released_refine_examined_ += qs.iterator->RefineExamined();
+            released_io_count_ += qs.iterator->IOCount();
+        }
         std::vector<CandidateHit>().swap(qs.pending);
         std::unordered_set<int64_t>().swap(qs.emitted_offsets);
         qs.pending_pos = 0;
@@ -2091,6 +2160,9 @@ class SearchSegmentIterator {
     bool emitted_any_chunk_{false};
     bool initial_batch_done_{false};
     int64_t cur_q_{0};
+    int64_t released_candidates_examined_{0};
+    int64_t released_refine_examined_{0};
+    int64_t released_io_count_{0};
     std::vector<QueryState> queries_;
 };
 
@@ -2200,6 +2272,21 @@ DeleteSearchSegmentIteratorChunk(CSearchSegmentIteratorChunk* chunk) {
         chunk->proto.proto_size = 0;
     }
     delete chunk;
+}
+
+void
+GetSearchSegmentIteratorDiagStats(CSearchSegmentIterator c_iter,
+                                  CSearchSegmentIteratorDiagStats* out) {
+    if (out == nullptr) {
+        return;
+    }
+    std::memset(out, 0, sizeof(CSearchSegmentIteratorDiagStats));
+    auto* iter =
+        static_cast<milvus::segcore::SearchSegmentIterator*>(c_iter);
+    if (iter == nullptr) {
+        return;
+    }
+    iter->FillDiagStats(out, false);
 }
 
 void

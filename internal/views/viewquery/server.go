@@ -16,8 +16,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+	"google.golang.org/protobuf/proto"
 )
 
 // Server implements ViewQueryService as a thin provider+scheduler adapter.
@@ -112,6 +114,20 @@ func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOn
 func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest, selection *viewpb.SegmentSelection, options *viewpb.SearchExecutionOptions) (retResp *internalpb.SearchResults, retErr error) {
 	totalTimer := workerQueryTotal.Begin()
 	defer totalTimer.EndError(&retErr)
+	var qnDiag *reduce.QNResourceDiag
+	if diagCfg := reduce.IncomingResourceDiagConfig(ctx); diagCfg.Enabled() {
+		qnDiag = reduce.NewQNResourceDiag(diagCfg, searchReq.GetBase().GetMsgID(), paramtable.GetNodeID(), searchReq.GetTopk(), searchReq.GetNq(), reduce.SearchStreamModeBatch)
+		ctx = reduce.WithQNResourceDiag(ctx, qnDiag)
+		defer func() {
+			if retErr != nil {
+				qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "err:" + retErr.Error() })
+			} else {
+				qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "ok" })
+			}
+			qnDiag.Flush(ctx)
+		}()
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "acquire_start"})
+	}
 	acquireTimer := workerQueryAcquire.Begin()
 	tasks, err := s.provider.AcquireSearchSegmentTasks(
 		ctx,
@@ -125,7 +141,18 @@ func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequ
 	if err != nil {
 		return nil, err
 	}
-	defer tasks.Release()
+	nHandles := int64(len(tasks.Tasks()))
+	reduce.GlobalActiveHandles.Add(nHandles)
+	defer func() {
+		tasks.Release()
+		reduce.GlobalActiveHandles.Add(-nHandles)
+		if qnDiag != nil {
+			qnDiag.AddEvent(reduce.DiagEvent{Kind: "tasks_release"})
+		}
+	}()
+	if qnDiag != nil {
+		qnDiag.AddEvent(reduce.DiagEvent{Kind: "acquire_end"})
+	}
 	if len(tasks.Tasks()) == 0 {
 		return emptySearchResults(searchReq), nil
 	}
@@ -138,6 +165,13 @@ func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequ
 	executeTimer.End(err)
 	if err != nil {
 		return nil, err
+	}
+	if qnDiag != nil {
+		qnDiag.AddEvent(reduce.DiagEvent{
+			Kind:       "batch_resp_ready",
+			QNBufBytes: int64(proto.Size(result)),
+			Accepted:   int64(len(result.GetResultData().GetScores())),
+		})
 	}
 	return result, nil
 }
@@ -169,6 +203,11 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 	if overrides := reduce.IncomingSearchStreamOverrides(stream.Context()); !overrides.Empty() {
 		streamCtx = reduce.WithSearchStreamOverrides(streamCtx, overrides)
 	}
+	var qnDiag *reduce.QNResourceDiag
+	if diagCfg := reduce.IncomingResourceDiagConfig(stream.Context()); diagCfg.Enabled() {
+		qnDiag = reduce.NewQNResourceDiag(diagCfg, legacyRequest.GetBase().GetMsgID(), paramtable.GetNodeID(), legacyRequest.GetTopk(), legacyRequest.GetNq(), "stream_pending")
+		streamCtx = reduce.WithQNResourceDiag(streamCtx, qnDiag)
+	}
 
 	chunkBytes := int(request.GetStreamChunkBytes())
 	if streamScheduler, ok := s.scheduler.(SearchStreamScheduler); ok && chunkBytes > 0 {
@@ -178,6 +217,15 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 		var retErr error
 		totalTimer := workerQueryTotal.Begin()
 		defer totalTimer.EndError(&retErr)
+		if qnDiag != nil {
+			defer func() {
+				if retErr != nil && qnDiag.ExitReason == "" {
+					qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "err:" + retErr.Error() })
+				}
+				qnDiag.Flush(streamCtx)
+			}()
+			qnDiag.AddEvent(reduce.DiagEvent{Kind: "acquire_start"})
+		}
 		acquireTimer := workerQueryAcquire.Begin()
 		tasks, err := s.provider.AcquireSearchSegmentTasks(
 			streamCtx,
@@ -192,7 +240,18 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			retErr = err
 			return err
 		}
-		defer tasks.Release()
+		nHandles := int64(len(tasks.Tasks()))
+		reduce.GlobalActiveHandles.Add(nHandles)
+		defer func() {
+			tasks.Release()
+			reduce.GlobalActiveHandles.Add(-nHandles)
+			if qnDiag != nil {
+				qnDiag.AddEvent(reduce.DiagEvent{Kind: "tasks_release"})
+			}
+		}()
+		if qnDiag != nil {
+			qnDiag.AddEvent(reduce.DiagEvent{Kind: "acquire_end"})
+		}
 
 		if len(tasks.Tasks()) == 0 {
 			retErr = sendSplitSearchChunks(stream, gate, emptySearchResults(legacyRequest), chunkBytes)
@@ -215,33 +274,99 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 			}()
 			// Registered after defer tasks.Release() so LIFO closes all native
 			// segment iterators before tasks.Release() runs.
-			defer rs.Close()
+			defer func() {
+				if qnDiag != nil {
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "rs_close_start"})
+				}
+				_ = rs.Close()
+				if qnDiag != nil {
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "rs_close_end"})
+				}
+			}()
 			groupSize := int64(1)
 			if legacyRequest.GetGroupByFieldId() > 0 || len(legacyRequest.GetGroupByFieldIds()) > 0 {
 				groupSize = max(int64(1), legacyRequest.GetGroupSize())
 			}
 			var emittedLastQuery int64
+			var chunkNo int
 			for {
+				chunkNo++
+				var waitStartUs int64
+				if qnDiag != nil {
+					waitStartUs = qnDiag.NowUs()
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "gate_wait_start", ChunkNo: chunkNo})
+				}
 				if waitErr := gate.Wait(); waitErr != nil {
+					if qnDiag != nil {
+						dur := qnDiag.NowUs() - waitStartUs
+						qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.GateWaitUs += dur })
+						qnDiag.AddEvent(reduce.DiagEvent{Kind: "gate_wait_end", ChunkNo: chunkNo, DurUs: dur, Note: waitErr.Error()})
+					}
 					if errors.Is(waitErr, io.EOF) {
+						if qnDiag != nil {
+							qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "gate_eof" })
+						}
 						return nil
+					}
+					if qnDiag != nil {
+						qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "gate_err:" + waitErr.Error() })
 					}
 					retErr = waitErr
 					return waitErr
 				}
+				if qnDiag != nil {
+					dur := qnDiag.NowUs() - waitStartUs
+					qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.GateWaitUs += dur })
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "gate_wait_end", ChunkNo: chunkNo, DurUs: dur})
+				}
+				var recvStartUs int64
+				if qnDiag != nil {
+					recvStartUs = qnDiag.NowUs()
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "recv_start", ChunkNo: chunkNo})
+				}
 				chunk, err := rs.Recv()
+				if qnDiag != nil {
+					dur := qnDiag.NowUs() - recvStartUs
+					qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.RecvUs += dur })
+					var hits int64
+					if chunk != nil && chunk.GetResultData() != nil {
+						hits = int64(len(chunk.GetResultData().GetScores()))
+					}
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "recv_end", ChunkNo: chunkNo, DurUs: dur, Accepted: hits})
+				}
 				if errors.Is(err, io.EOF) {
+					if qnDiag != nil {
+						qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "eof" })
+					}
 					return nil
 				}
 				if err != nil {
+					if qnDiag != nil {
+						qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "recv_err:" + err.Error() })
+					}
 					retErr = err
 					return err
+				}
+				var sendStartUs int64
+				if qnDiag != nil {
+					sendStartUs = qnDiag.NowUs()
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "send_start", ChunkNo: chunkNo})
 				}
 				if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
 					Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
 				}); err != nil {
+					if qnDiag != nil {
+						dur := qnDiag.NowUs() - sendStartUs
+						qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.SendUs += dur; d.ExitReason = "send_err:" + err.Error() })
+						qnDiag.AddEvent(reduce.DiagEvent{Kind: "send_end", ChunkNo: chunkNo, DurUs: dur, Note: err.Error()})
+					}
 					retErr = err
 					return err
+				}
+				if qnDiag != nil {
+					dur := qnDiag.NowUs() - sendStartUs
+					qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.SendUs += dur; d.EmittedChunks++ })
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "send_end", ChunkNo: chunkNo, DurUs: dur})
 				}
 				// OrderedReduceStream yields at the final query's hit-limit
 				// boundary (topK * groupSize) and leaves stopping to the caller.
@@ -264,10 +389,17 @@ func (s *Server) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewS
 					}
 					emittedLastQuery += topks[nq-1]
 					if emittedLastQuery >= hitLimit {
+						if qnDiag != nil {
+							qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.ExitReason = "hit_limit" })
+						}
 						return nil
 					}
 				}
 			}
+		}
+
+		if qnDiag != nil {
+			qnDiag.SetMeta(func(d *reduce.QNResourceDiag) { d.Mode = "stream_fallback_batch" })
 		}
 
 		result, err := s.scheduler.Search(streamCtx, tasks)

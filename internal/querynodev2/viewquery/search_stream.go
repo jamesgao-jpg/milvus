@@ -325,14 +325,43 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	}
 
 	type openedLeaf struct {
-		iter  *segcore.SearchSegmentIterator
-		unpin func()
+		iter      *segcore.SearchSegmentIterator
+		unpin     func()
+		counted   bool
+		readerPin bool
+	}
+	qnDiag := reduce.QNResourceDiagFromContext(ctx)
+	if qnDiag != nil {
+		segIDs := make([]int64, len(selected))
+		for i, seg := range selected {
+			segIDs[i] = seg.ID()
+		}
+		modeName := overrides.Mode
+		if modeName == "" {
+			if scaleFactor < 0 {
+				modeName = reduce.SearchStreamModeAnnIter
+			} else {
+				modeName = reduce.SearchStreamModeProgressive
+			}
+		}
+		qnDiag.SetMeta(func(d *reduce.QNResourceDiag) {
+			d.Mode = modeName
+			d.BatchSize = batchSize
+			d.Prefill = enablePrefill
+			d.SelectedSegIDs = segIDs
+		})
 	}
 	opened := make([]openedLeaf, len(selected))
 	closeOpened := func() {
 		for _, leaf := range opened {
 			if leaf.iter != nil {
 				_ = leaf.iter.Close()
+				if leaf.counted {
+					reduce.GlobalOpenSegmentIterators.Add(-1)
+				}
+				if leaf.readerPin {
+					reduce.GlobalActiveReaderPins.Add(-1)
+				}
 			}
 			if leaf.unpin != nil {
 				leaf.unpin()
@@ -341,11 +370,57 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 	}
 
 	openOne := func(openCtx context.Context, idx int) error {
+		segID := selected[idx].ID()
+		var openStartUs int64
+		if qnDiag != nil {
+			openStartUs = qnDiag.NowUs()
+			qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+				s.OpenStartUs = nowUs
+			})
+			qnDiag.AddEvent(reduce.DiagEvent{Kind: "open_start", SegID: segID})
+		}
 		it, unpin, openErr := openers[idx].OpenSearchSegmentIterator(openCtx, searchReq, fullTopK, batchSize, scaleFactor)
 		if openErr != nil {
 			return openErr
 		}
-		opened[idx] = openedLeaf{iter: it, unpin: unpin}
+		reduce.GlobalOpenSegmentIterators.Add(1)
+		hasPin := false
+		if qnDiag != nil {
+			st := it.GetDiagStats()
+			hasPin = st.IndexReaderAlive
+			if hasPin {
+				reduce.GlobalActiveReaderPins.Add(1)
+			}
+			qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+				s.OpenEndUs = nowUs
+				s.IdxID = st.IndexIdentity
+				s.IdxCached = st.IndexIsCachedSlot
+				s.IdxPinCells = st.IndexUsedPinCells
+				if st.IterWorkspaceBytes > s.PeakIterBytes {
+					s.PeakIterBytes = st.IterWorkspaceBytes
+				}
+				if st.GroupMapBytes > s.PeakGroupBytes {
+					s.PeakGroupBytes = st.GroupMapBytes
+				}
+				if st.FilterAndMetaBytes > s.PeakFilterMetaBytes {
+					s.PeakFilterMetaBytes = st.FilterAndMetaBytes
+				}
+			})
+			qnDiag.AddEvent(reduce.DiagEvent{
+				Kind:            "open_end",
+				SegID:           segID,
+				DurUs:           qnDiag.NowUs() - openStartUs,
+				IterBytes:       st.IterWorkspaceBytes,
+				GroupBytes:      st.GroupMapBytes,
+				FilterMetaBytes: st.FilterAndMetaBytes,
+				IterAlive:       reduce.BoolPtr(st.IteratorAlive),
+				ReaderAlive:     reduce.BoolPtr(st.IndexReaderAlive),
+				IdxID:           st.IndexIdentity,
+				IdxCached:       st.IndexIsCachedSlot,
+				IdxPinCells:     st.IndexUsedPinCells,
+			})
+		}
+		opened[idx] = openedLeaf{iter: it, unpin: unpin, counted: true, readerPin: hasPin}
 		return nil
 	}
 
@@ -385,21 +460,128 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		vchannel := handle.Segment().VChannel()
 		relatedDataSize := segments.GetSegmentRelatedDataSize(seg)
 		minQueryIdx := &atomic.Int64{}
+		var segPullNo atomic.Int64
 
 		children[i] = &searchSegmentIteratorStream{
 			SegmentIterator: reduce.NewSegmentIterator(
 				ctx,
 				func(pullCtx context.Context) (*internalpb.SearchResults, error) {
 					pullCalls.Add(1)
+					pNo := int(segPullNo.Add(1))
+					var pullStartUs int64
+					var isPrefill bool
+					if qnDiag != nil {
+						isPrefill = qnDiag.ConsumeNextPullPrefill(segID)
+						pullStartUs = qnDiag.NowUs()
+						qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+							s.Pulls++
+							if isPrefill {
+								s.PrefillPulls++
+							} else {
+								s.DemandPulls++
+							}
+							if s.FirstPullStartUs == 0 {
+								s.FirstPullStartUs = nowUs
+							}
+						})
+						qnDiag.AddEvent(reduce.DiagEvent{
+							Kind:      "pull_start",
+							SegID:     segID,
+							PullNo:    pNo,
+							IsPrefill: isPrefill,
+						})
+					}
 					chunk, nextErr := leaf.iter.Next(pullCtx, minQueryIdx.Load())
 					if nextErr != nil {
 						if errors.Is(nextErr, io.EOF) {
 							eofSegments.Add(1)
+							if qnDiag != nil {
+								var st segcore.SearchSegmentIteratorDiagStats
+								if chunk != nil {
+									st = chunk.Diag
+								}
+								qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+									s.Exhausted = true
+									s.LastPullEndUs = nowUs
+									if st.CandidatesExamined > s.CandExamined {
+										s.CandExamined = st.CandidatesExamined
+									}
+									if st.RefineExamined > s.RefineExamined {
+										s.RefineExamined = st.RefineExamined
+									}
+									if st.IOCount > s.IOCount {
+										s.IOCount = st.IOCount
+									}
+									if st.QueryStateReleased && s.QueryStateReleasedUs == 0 {
+										s.QueryStateReleasedUs = nowUs
+									}
+								})
+								qnDiag.AddEvent(reduce.DiagEvent{
+									Kind:               "pull_eof",
+									SegID:              segID,
+									PullNo:             pNo,
+									IsPrefill:          isPrefill,
+									DurUs:              qnDiag.NowUs() - pullStartUs,
+									IterBytes:          st.IterWorkspaceBytes,
+									GroupBytes:         st.GroupMapBytes,
+									FilterMetaBytes:    st.FilterAndMetaBytes,
+									CandExamined:       st.CandidatesExamined,
+									RefineExamined:     st.RefineExamined,
+									IOCount:            st.IOCount,
+									IterAlive:          reduce.BoolPtr(st.IteratorAlive),
+									ReaderAlive:        reduce.BoolPtr(st.IndexReaderAlive),
+									QueryStateReleased: st.QueryStateReleased,
+								})
+							}
 							return nil, io.EOF
 						}
 						return nil, nextErr
 					}
 					pulledCandidates.Add(chunk.PulledCount)
+					if qnDiag != nil {
+						st := chunk.Diag
+						qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+							s.LastPullEndUs = nowUs
+							s.PulledCandidates += chunk.PulledCount
+							s.HitsReturnedToQN += chunk.AcceptedCount
+							s.CandExamined = st.CandidatesExamined
+							s.RefineExamined = st.RefineExamined
+							s.IOCount = st.IOCount
+							if st.IterWorkspaceBytes > s.PeakIterBytes {
+								s.PeakIterBytes = st.IterWorkspaceBytes
+							}
+							if st.GroupMapBytes > s.PeakGroupBytes {
+								s.PeakGroupBytes = st.GroupMapBytes
+							}
+							if st.FilterAndMetaBytes > s.PeakFilterMetaBytes {
+								s.PeakFilterMetaBytes = st.FilterAndMetaBytes
+							}
+							if st.QueryStateReleased {
+								s.Exhausted = true
+								if s.QueryStateReleasedUs == 0 {
+									s.QueryStateReleasedUs = nowUs
+								}
+							}
+						})
+						qnDiag.AddEvent(reduce.DiagEvent{
+							Kind:               "pull_end",
+							SegID:              segID,
+							PullNo:             pNo,
+							IsPrefill:          isPrefill,
+							DurUs:              qnDiag.NowUs() - pullStartUs,
+							IterBytes:          st.IterWorkspaceBytes,
+							GroupBytes:         st.GroupMapBytes,
+							FilterMetaBytes:    st.FilterAndMetaBytes,
+							Pulled:             chunk.PulledCount,
+							Accepted:           chunk.AcceptedCount,
+							CandExamined:       st.CandidatesExamined,
+							RefineExamined:     st.RefineExamined,
+							IOCount:            st.IOCount,
+							IterAlive:          reduce.BoolPtr(st.IteratorAlive),
+							ReaderAlive:        reduce.BoolPtr(st.IndexReaderAlive),
+							QueryStateReleased: st.QueryStateReleased,
+						})
+					}
 					res := &internalpb.SearchResults{
 						Status:             merr.Success(),
 						Base:               &commonpb.MsgBase{SourceID: serverID},
@@ -426,13 +608,47 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 					return res, nil
 				},
 				func() error {
+					if qnDiag != nil {
+						qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+							s.IterCloseStartUs = nowUs
+						})
+						qnDiag.AddEvent(reduce.DiagEvent{Kind: "iter_close_start", SegID: segID})
+					}
 					closeErr := leaf.iter.Close()
+					if leaf.counted {
+						reduce.GlobalOpenSegmentIterators.Add(-1)
+					}
+					if leaf.readerPin {
+						reduce.GlobalActiveReaderPins.Add(-1)
+					}
+					if qnDiag != nil {
+						qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+							s.IterCloseEndUs = nowUs
+						})
+						qnDiag.AddEvent(reduce.DiagEvent{
+							Kind:            "iter_close_end",
+							SegID:           segID,
+							IterBytes:       0,
+							GroupBytes:      0,
+							FilterMetaBytes: 0,
+							IterAlive:       reduce.BoolPtr(false),
+							ReaderAlive:     reduce.BoolPtr(false),
+						})
+					}
 					if leaf.unpin != nil {
 						leaf.unpin()
 					}
 					return closeErr
 				},
-				handle.Release,
+				func() {
+					handle.Release()
+					if qnDiag != nil {
+						qnDiag.UpdateSegment(segID, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+							s.HandleReleaseUs = nowUs
+						})
+						qnDiag.AddEvent(reduce.DiagEvent{Kind: "handle_release", SegID: segID})
+					}
+				},
 			),
 			minQueryIdx: minQueryIdx,
 		}
@@ -455,6 +671,41 @@ func (e *DirectSegmentTaskExecutor) OpenSearchStream(
 		ord.WithPrefill(enablePrefill)
 		if reduce.SearchStreamPullGateEnabled(ctx) {
 			ord.WithChunkMaxHits(int(batchSize))
+		}
+		if qnDiag != nil {
+			segIDByIdx := make([]int64, len(selected))
+			for i, h := range handles {
+				segIDByIdx[i] = h.ID()
+			}
+			ord.WithDiagObserver(&searchreducestream.OrderedReduceDiagObserver{
+				OnRecvStart: func(childIndex int, isPrefill bool) {
+					qnDiag.MarkNextPullPrefill(segIDByIdx[childIndex], isPrefill)
+				},
+				OnChildEOF: func(childIndex int) {
+					sid := segIDByIdx[childIndex]
+					qnDiag.UpdateSegment(sid, func(s *reduce.QNSegmentDiagSummary, nowUs int64) {
+						s.Exhausted = true
+						s.ChildEOFUs = nowUs
+					})
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "child_eof", SegID: sid})
+				},
+				OnUnitMerged: func(childIndex int) {
+					sid := segIDByIdx[childIndex]
+					qnDiag.UpdateSegment(sid, func(s *reduce.QNSegmentDiagSummary, _ int64) {
+						s.HitsMerged++
+					})
+				},
+				OnChildDiscard: func(childIndex int, childBufHits int64, prefetchedHits int64) {
+					sid := segIDByIdx[childIndex]
+					qnDiag.UpdateSegment(sid, func(s *reduce.QNSegmentDiagSummary, _ int64) {
+						s.ChildBufDiscardedHits += childBufHits
+						s.PrefillDiscardedHits += prefetchedHits
+					})
+				},
+				OnBufferBytes: func(totalBytes int64) {
+					qnDiag.AddEvent(reduce.DiagEvent{Kind: "qn_buf", QNBufBytes: totalBytes})
+				},
+			})
 		}
 	}
 	return &observedSearchReduceStream{

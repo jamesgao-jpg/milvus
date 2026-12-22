@@ -205,6 +205,7 @@ func SearchStreamPullGateEnabled(ctx context.Context) bool {
 type grpcReduceStream[T any] struct {
 	recv         func() (T, error)  // Receives and unwraps one operation-specific response.
 	sendDoorbell func() error       // Optional zero-proto +1 credit doorbell sent before Recv #2+.
+	beforeCredit func(int)          // Optional diagnostic hook run OUTSIDE sendMu before credit #2+.
 	closeSend    func() error       // Closes the request-scoped RPC's send side.
 	cancel       context.CancelFunc // Cancels the RPC and unblocks Recv.
 	interruptErr func() error       // Preserves the operation's unimplemented Interrupt error.
@@ -214,6 +215,7 @@ type grpcReduceStream[T any] struct {
 	closeErr    error       // Result of closing the client send side.
 	closed      atomic.Bool // Records Close across concurrent Recv and Close calls.
 	receivedOne bool        // Tracks whether Chunk #1 has already been read.
+	creditsSent int         // Number of follow-up credits sent (first follow-up is credit #2).
 	finished    bool        // Whether the server has returned EOF.
 }
 
@@ -294,6 +296,10 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 		}
 		streamContext = metadata.AppendToOutgoingContext(streamContext, kv...)
 	}
+	if diagCfg := ResourceDiagConfigFromContext(ctx); diagCfg.Enabled() {
+		streamContext = AppendResourceDiagOutgoingMetadata(streamContext, diagCfg)
+	}
+	beforeCredit := BeforeCreditHookFromContext(ctx)
 	clientStream, err := client.SearchOnViewStream(streamContext)
 	if err != nil {
 		cancel()
@@ -333,6 +339,7 @@ func NewSearchGRPCReduceStream(ctx context.Context, client viewpb.ViewQueryServi
 			return nil, merr.WrapErrServiceInternalMsg("SearchOnViewStream returned response without a payload")
 		},
 		sendDoorbell: sendDoorbell,
+		beforeCredit: beforeCredit,
 		closeSend:    clientStream.CloseSend,
 		cancel:       cancel,
 		interruptErr: func() error {
@@ -350,6 +357,10 @@ func (s *grpcReduceStream[T]) Recv() (T, error) {
 		return zero, io.ErrClosedPipe
 	}
 	if s.receivedOne && s.sendDoorbell != nil {
+		s.creditsSent++
+		if s.beforeCredit != nil && !s.closed.Load() {
+			s.beforeCredit(s.creditsSent + 1)
+		}
 		s.sendMu.Lock()
 		if !s.closed.Load() {
 			// Send an empty SearchOnViewStreamRequest doorbell (+1 credit).
